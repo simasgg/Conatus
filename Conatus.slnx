@@ -1,0 +1,15 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="Conatus.Dsp/Conatus.Dsp.csproj" />
+  <Project Path="Conatus.Engine/Conatus.Engine.csproj" />
+  <Project Path="Conatus.Ui/Conatus.Ui.csproj">
+    <Platform Solution="*|x64" Project="x64" />
+  </Project>
+  <Project Path="Conatus.Standalone/Conatus.Standalone.csproj">
+    <Platform Solution="*|x64" Project="x64" />
+  </Project>
+  <Project Path="Conatus.TestHarness/Conatus.TestHarness.csproj" />
+  <Project Path="Conatus.Tests/Conatus.Tests.csproj" />
+</Solution>

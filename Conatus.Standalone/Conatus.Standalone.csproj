@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- The standalone instrument: the first target and the editor's development host. -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Platforms>x64</Platforms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+
+    <!-- The audio callback will share the process with the GC: the workstation concurrent
+         collector keeps collections short and off the hot path. -->
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+
+    <!-- Product metadata; the version comes from Directory.Build.props. -->
+    <Authors>Conatus</Authors>
+    <Product>Conatus</Product>
+    <Description>Conatus - an eight-oscillator drift synth.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Conatus.Engine\Conatus.Engine.csproj" />
+    <ProjectReference Include="..\Conatus.Ui\Conatus.Ui.csproj" />
+  </ItemGroup>
+
+</Project>
