@@ -1,3 +1,5 @@
+using Conatus.Dsp.Shared;
+using Conatus.Dsp.Voices;
 using Conatus.Engine.Parameters;
 
 namespace Conatus.Engine;
@@ -10,14 +12,26 @@ namespace Conatus.Engine;
 /// <see cref="Process(float[],float[],int,int)"/> is the audio-thread hot path: no allocation, no
 /// locks, no strings.
 ///
-/// This is the skeleton: the tick grid and the render loop are in place and the output is
-/// silence. The eight voices, the mapper that drives them, the envelope and the output chain are
-/// added by the following phases.
+/// So far the engine is the eight voices, always sounding. The pulse width, the resonance and the
+/// delay feedback are live; each voice's pitch, delay time, cutoff and place in the stereo field
+/// are a fixed chord until the mapper derives them from the rings and the markers. The envelope
+/// and the output chain are added by the following phases.
 /// </summary>
 public sealed class ConatusEngine
 {
     public const int ControlInterval = 32;
     public const double DefaultSampleRate = 48000.0;
+
+    // The chord the voices hold until the rings and markers drive them: an open D minor ninth,
+    // voice 1 lowest. The delay times run from the shortest the line has to nearly half a second,
+    // so raising the feedback turns the low voices into combs and gives the high ones echoes; the
+    // cutoffs open with the pitch, and the voices fan out from the centre.
+    private static readonly float[] ChordHz = NotesToHz([38f, 45f, 50f, 53f, 60f, 64f, 69f, 74f]);
+    private static readonly float[] ChordDelaySeconds = [0.0001f, 0.0005f, 0.002f, 0.007f, 0.02f, 0.06f, 0.18f, 0.45f];
+    private static readonly float[] ChordCutoffHz = [900f, 1400f, 2000f, 2800f, 4000f, 5600f, 8000f, 11000f];
+    private static readonly float[] ChordPan = [0f, -0.25f, 0.25f, -0.5f, 0.5f, -0.75f, 0.75f, 0f];
+
+    private readonly VoiceBank voices = new();
 
     private double sampleRate = DefaultSampleRate;
     private bool prepared;
@@ -41,6 +55,7 @@ public sealed class ConatusEngine
     public void Prepare(double sampleRate, int maxBlockSize)
     {
         this.sampleRate = sampleRate <= 0 ? DefaultSampleRate : sampleRate;
+        voices.Prepare(this.sampleRate);
         prepared = true;
         Reset();
     }
@@ -48,14 +63,15 @@ public sealed class ConatusEngine
     public void Reset() => Reset(seed);
 
     /// <summary>
-    /// Applies the current parameters without gliding and restarts every random source from
-    /// <paramref name="seed"/>: two engines reset with the same parameters and seed render the
-    /// same samples.
+    /// Applies the current parameters without gliding, empties every voice and restarts every
+    /// random source from <paramref name="seed"/>: two engines reset with the same parameters and
+    /// seed render the same samples.
     /// </summary>
     public void Reset(ulong seed)
     {
         this.seed = seed;
         ControlTick();
+        voices.Reset(seed);
         samplesUntilTick = 0;
     }
 
@@ -82,19 +98,27 @@ public sealed class ConatusEngine
             }
 
             var run = Math.Min(samplesUntilTick, end - i);
-            for (var n = 0; n < run; n++)
-            {
-                left[i] = 0f;
-                right[i] = 0f;
-                i++;
-            }
-
+            voices.Process(left, right, i, run);
+            i += run;
             samplesUntilTick -= run;
         }
     }
 
-    /// <summary>Reads the parameter bank and sets every block's targets. Runs on the audio thread; allocation-free. Nothing to set until the voices exist.</summary>
+    /// <summary>Reads the parameter bank and sets every block's targets. Runs on the audio thread; allocation-free.</summary>
     private void ControlTick()
     {
+        var bank = Parameters;
+        voices.SetTone(bank.Get(ParamId.PulseWidth), bank.Get(ParamId.Resonance), bank.Get(ParamId.DelayFeedback));
+        for (var v = 0; v < VoiceBank.VoiceCount; v++)
+            voices.SetVoice(v, ChordHz[v], ChordDelaySeconds[v], ChordCutoffHz[v], ChordPan[v]);
+    }
+
+    private static float[] NotesToHz(float[] midiNotes)
+    {
+        var hz = new float[midiNotes.Length];
+        for (var i = 0; i < hz.Length; i++)
+            hz[i] = Tuning.NoteToHz(midiNotes[i]);
+
+        return hz;
     }
 }
