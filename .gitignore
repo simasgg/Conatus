@@ -493,6 +493,9 @@ $RECYCLE.BIN/
 conatus_*.wav
 *.wav
 
+# The listening sets a phase is judged by, with the patch each file holds written next to them.
+/renders/
+
 # Private working material: design notes, listening references and the naming denylist that
 # tools/Check-Naming.ps1 reads. Never published.
 /reference/

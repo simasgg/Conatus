@@ -1,37 +1,35 @@
 using Conatus.Dsp.Shared;
 using Conatus.Dsp.Voices;
+using Conatus.Engine.Mapping;
 using Conatus.Engine.Parameters;
 
 namespace Conatus.Engine;
 
 /// <summary>
 /// The instrument: owns the live <see cref="Parameters"/> and renders them. Every
-/// <see cref="ControlInterval"/> samples a control tick reads the parameter bank and sets the
-/// targets the audio path glides to per sample. The tick grid runs independently of the host's
-/// block boundaries, so a render is bit-identical whatever block size it is cut into.
+/// <see cref="ControlInterval"/> samples a control tick reads the parameter bank, lets the
+/// <see cref="RingMapper"/> turn the rings and the markers into eight voices' settings, and sets
+/// the targets the audio path glides to per sample. The tick grid runs independently of the
+/// host's block boundaries, so a render is bit-identical whatever block size it is cut into.
 /// <see cref="Process(float[],float[],int,int)"/> is the audio-thread hot path: no allocation, no
 /// locks, no strings.
 ///
-/// So far the engine is the eight voices, always sounding. The pulse width, the resonance and the
-/// delay feedback are live; each voice's pitch, delay time, cutoff and place in the stereo field
-/// are a fixed chord until the mapper derives them from the rings and the markers. The envelope
-/// and the output chain are added by the following phases.
+/// So far the engine is the eight voices, always sounding, driven by the six rings and the eight
+/// markers and modulating each other. There is no keyboard yet: the voices hold
+/// <see cref="HeldNote"/>, each at its ring's distance from it and brought onto the nearest
+/// semitone. The scale, the envelope and the output chain are added by the following phases.
 /// </summary>
 public sealed class ConatusEngine
 {
     public const int ControlInterval = 32;
     public const double DefaultSampleRate = 48000.0;
 
-    // The chord the voices hold until the rings and markers drive them: an open D minor ninth,
-    // voice 1 lowest. The delay times run from the shortest the line has to nearly half a second,
-    // so raising the feedback turns the low voices into combs and gives the high ones echoes; the
-    // cutoffs open with the pitch, and the voices fan out from the centre.
-    private static readonly float[] ChordHz = NotesToHz([38f, 45f, 50f, 53f, 60f, 64f, 69f, 74f]);
-    private static readonly float[] ChordDelaySeconds = [0.0001f, 0.0005f, 0.002f, 0.007f, 0.02f, 0.06f, 0.18f, 0.45f];
-    private static readonly float[] ChordCutoffHz = [900f, 1400f, 2000f, 2800f, 4000f, 5600f, 8000f, 11000f];
-    private static readonly float[] ChordPan = [0f, -0.25f, 0.25f, -0.5f, 0.5f, -0.75f, 0.75f, 0f];
+    /// <summary>The note the voices are tuned around until notes can be played: C3, as a MIDI note number.</summary>
+    public const float HeldNote = 48f;
 
     private readonly VoiceBank voices = new();
+    private readonly VoiceMap map = new();
+    private readonly float[] resolved = new float[ParameterTable.Count];
 
     private double sampleRate = DefaultSampleRate;
     private bool prepared;
@@ -46,6 +44,16 @@ public sealed class ConatusEngine
 
     /// <summary>The seed every random source was last reset from.</summary>
     public ulong Seed => seed;
+
+    /// <summary>How a marker picks from a ring. Both ways are built to be compared by ear; set it before a <see cref="Reset()"/>, not while rendering.</summary>
+    public PickMode Pick { get; set; } = PickMode.Projected;
+
+    /// <summary>Where the voices listen to each other. Both places are built to be compared by ear; set it before a <see cref="Reset()"/>, not while rendering.</summary>
+    public ModulationTap Tap
+    {
+        get => voices.Tap;
+        set => voices.Tap = value;
+    }
 
     /// <summary>
     /// Sizes everything for a sample rate and the largest block the host will ask for. Called off
@@ -104,21 +112,23 @@ public sealed class ConatusEngine
         }
     }
 
+    /// <summary>The pitch a voice sounds at: the held note plus its ring's semitones, on the nearest semitone.</summary>
+    public static float VoiceNote(float semitones) => MathF.Floor(HeldNote + semitones + 0.5f);
+
     /// <summary>Reads the parameter bank and sets every block's targets. Runs on the audio thread; allocation-free.</summary>
     private void ControlTick()
     {
-        var bank = Parameters;
-        voices.SetTone(bank.Get(ParamId.PulseWidth), bank.Get(ParamId.Resonance), bank.Get(ParamId.DelayFeedback));
+        // One snapshot per tick: everything below sees the same patch, and what will later move
+        // the markers by itself has one place to do it, in front of the mapper.
+        Parameters.CopyTo(resolved);
+        RingMapper.Map(resolved, Pick, map);
+
+        voices.SetTone(resolved[(int)ParamId.PulseWidth], resolved[(int)ParamId.Resonance], resolved[(int)ParamId.DelayFeedback]);
+        voices.SetModulation(map.FmDepth, map.AmDepth);
         for (var v = 0; v < VoiceBank.VoiceCount; v++)
-            voices.SetVoice(v, ChordHz[v], ChordDelaySeconds[v], ChordCutoffHz[v], ChordPan[v]);
-    }
-
-    private static float[] NotesToHz(float[] midiNotes)
-    {
-        var hz = new float[midiNotes.Length];
-        for (var i = 0; i < hz.Length; i++)
-            hz[i] = Tuning.NoteToHz(midiNotes[i]);
-
-        return hz;
+        {
+            voices.SetVoice(v, Tuning.NoteToHz(VoiceNote(map.Semitones[v])), map.DelaySeconds[v], map.CutoffHz[v], map.Pan[v]);
+            voices.SetSource(v, map.Source[v]);
+        }
     }
 }

@@ -5,7 +5,8 @@ namespace Conatus.Dsp.Voices;
 
 /// <summary>
 /// One of the eight voices, whole: pulse oscillator, delay, lowpass, a soft clip, a DC blocker and
-/// a place between left and right.
+/// a place between left and right. Its pitch and its level can each be bent by a signal from
+/// outside - in the instrument, another voice.
 ///
 /// <para>
 /// The clip is what keeps a voice from running away: whatever the delay's feedback and the
@@ -102,11 +103,13 @@ internal sealed class VoiceUnit
     /// </summary>
     /// <param name="fm">Frequency modulation, added to 1 to scale the pitch.</param>
     /// <param name="am">Amplitude modulation, added to 1 to scale the level.</param>
+    /// <param name="wave">The oscillator by itself: before the amplitude modulation, the delay and the filter.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public float Process(float fm, float am, ref float left, ref float right)
+    public float Process(float fm, float am, ref float left, ref float right, out float wave)
     {
-        var x = oscillator.Process(fm, am);
-        x = delay.Process(x);
+        // The level is scaled here and not inside the oscillator, so the bare wave stays available.
+        wave = oscillator.Process(fm, 0f);
+        var x = delay.Process(wave * (1f + am));
         x = filter.Process(x);
         var y = dcBlocker.Process(DspHelper.SoftClip(x * Headroom, Headroom, ClipCeiling));
         left += y * panLeft.Next();

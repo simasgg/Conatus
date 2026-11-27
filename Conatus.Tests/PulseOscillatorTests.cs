@@ -277,6 +277,47 @@ public class PulseOscillatorTests(ITestOutputHelper output)
         }
     }
 
+    [Theory]
+    [InlineData(7, 3)]
+    [InlineData(3, 1)]
+    [InlineData(15, 2)]
+    [InlineData(2, 9)]
+    public void Modulated_By_Another_Pulse_It_Keeps_Its_Aliases_Under_Minus_60_dB(int carrierMultiple, int sourceMultiple)
+    {
+        // Two pulses on multiples of one frequency: everything their modulation truly makes -
+        // every sum and difference of their harmonics - falls on that grid, and whatever folds
+        // back from above half the sample rate falls beside it. A bare pulse is the brightest
+        // source a voice can be given, so this is the worst case.
+        const int gridBins = 97;
+        const int lead = SampleRate / 2;
+        var grid = gridBins * BinHz;
+
+        foreach (var (fm, am) in new[] { (0.5f, 0f), (0f, 1f), (0.2f, 0.3f) })
+        {
+            var carrier = Make((float)(carrierMultiple * grid));
+            var source = Make((float)(sourceMultiple * grid), phase: 0.611);
+            var y = new float[FftSize + lead];
+            var heard = 0f;
+            for (var i = 0; i < y.Length; i++)
+            {
+                y[i] = carrier.Process(fm * heard, am * heard);
+                heard = source.Process(0f, 0f);
+            }
+
+            var mags = Spectrum.MagnitudeDb(y[lead..], FftSize);
+            var loudest = mags.Skip(8).Max();
+            var beside = double.NegativeInfinity;
+            for (var k = 8; k <= (int)(12000 / BinHz); k++)
+            {
+                if (Math.Abs(k - Math.Round((double)k / gridBins) * gridBins) > 7)
+                    beside = Math.Max(beside, mags[k]);
+            }
+
+            output.WriteLine($"{carrierMultiple * grid:F0} Hz by {sourceMultiple * grid:F0} Hz, pitch depth {fm}, level depth {am}: {beside - loudest:F1} dB below 12 kHz");
+            Assert.True(beside - loudest < -60, $"pitch depth {fm}, level depth {am}: {beside - loudest:F1} dB (limit -60 dB)");
+        }
+    }
+
     [Fact]
     public void A_Frequency_Jump_Glides()
     {

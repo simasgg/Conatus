@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
+using Conatus.Dsp.Voices;
 using Conatus.Engine;
+using Conatus.Engine.Mapping;
 using Conatus.Engine.Parameters;
 using Conatus.TestHarness;
 
@@ -9,17 +11,31 @@ using Conatus.TestHarness;
 //     --seconds <n>        length to render (default 10)
 //     --rate <hz>          sample rate (default 48000)
 //     --block <n>          block size the render is cut into (default 512)
+//     --seed <n>           roll the rings and the markers from this seed, and start the voices
+//                          from it; without it the init patch is rendered
 //     --set <Name=Value>   override one parameter (enum name or display name; repeatable). A bare
 //                          number is the stored value ("Voice3X=0.9", "Attack=0.02", "Volume=-6");
 //                          anything else is read as the panel shows it ("Attack=20 ms",
-//                          "PitchSpread=25 %", "Scale=Dorian")
+//                          "PitchSpread=25 %", "Scale=Dorian"). Applied after a --seed roll
 //     --at <seconds> <Name=Value>  change a parameter at that time into the file (repeatable)
+//     --ramp <from> <to> <Name=Value>  move a parameter in a straight line from where it is at
+//                          <from> seconds to the value at <to> seconds (repeatable)
+//     --orbit <distance>   let every marker circle the place it has, each on a loop of its own
+//                          length, this far from it (0-1 of the field): what the patch does when
+//                          its markers move by themselves
+//     --pick <projected|stepped>   how a marker picks from a ring (default projected)
+//     --tap <voice|oscillator>     where the voices listen to each other (default voice)
 //     --preroll <seconds>  let the engine run this long before the file starts, so the delay
 //                          lines are full and no voice enters late (default 1)
 //     --fade <ms>          fade the file in and out over this long, so its edges do not tick
 //                          (default 10; 0 = none)
 //     --out <path>         output file (default ./conatus_out.wav, 24-bit stereo)
 //     --dump-params        print the parameter table and exit
+const int RampStep = 32;
+const double OrbitBaseSeconds = 9.0;
+const double OrbitStepSeconds = 2.3;
+const double OrbitRatio = 1.37;
+
 var seconds = 10.0;
 var sampleRate = 48000;
 var block = 512;
@@ -28,6 +44,11 @@ var fadeMs = 10.0;
 var outputPath = Path.GetFullPath("conatus_out.wav");
 var overrides = new List<(ParamInfo Info, float Value)>();
 var changes = new List<(double Seconds, ParamInfo Info, float Value)>();
+var ramps = new List<Ramp>();
+var pick = PickMode.Projected;
+var tap = ModulationTap.Voice;
+var orbit = 0.0;
+ulong? seed = null;
 var dumpParams = false;
 
 for (var i = 0; i < args.Length; i++)
@@ -46,6 +67,26 @@ for (var i = 0; i < args.Length; i++)
         fadeMs = double.Parse(args[++i], CultureInfo.InvariantCulture);
     else if (Is(a, "--out") && hasValue)
         outputPath = Path.GetFullPath(args[++i]);
+    else if (Is(a, "--seed") && hasValue)
+        seed = ulong.Parse(args[++i], CultureInfo.InvariantCulture);
+    else if (Is(a, "--orbit") && hasValue)
+        orbit = double.Parse(args[++i], CultureInfo.InvariantCulture);
+    else if (Is(a, "--pick") && hasValue)
+    {
+        if (!Enum.TryParse(args[++i], true, out pick))
+        {
+            Console.WriteLine($"--pick takes projected or stepped, not '{args[i]}'.");
+            return 1;
+        }
+    }
+    else if (Is(a, "--tap") && hasValue)
+    {
+        if (!Enum.TryParse(args[++i], true, out tap))
+        {
+            Console.WriteLine($"--tap takes voice or oscillator, not '{args[i]}'.");
+            return 1;
+        }
+    }
     else if (Is(a, "--set") && hasValue)
     {
         if (!TryReadAssignment(args[++i], out var info, out var value))
@@ -60,6 +101,15 @@ for (var i = 0; i < args.Length; i++)
             return 1;
 
         changes.Add((at, info, value));
+    }
+    else if (Is(a, "--ramp") && i + 3 < args.Length)
+    {
+        var from = double.Parse(args[++i], CultureInfo.InvariantCulture);
+        var to = double.Parse(args[++i], CultureInfo.InvariantCulture);
+        if (!TryReadAssignment(args[++i], out var info, out var value))
+            return 1;
+
+        ramps.Add(new Ramp(from, to, info, value));
     }
     else if (Is(a, "--dump-params"))
         dumpParams = true;
@@ -82,8 +132,11 @@ if (seconds <= 0 || sampleRate <= 0 || block <= 0 || preroll < 0 || fadeMs < 0)
     return 1;
 }
 
-var engine = new ConatusEngine();
+var engine = new ConatusEngine { Pick = pick, Tap = tap };
 var bank = engine.Parameters;
+if (seed is { } rolled)
+    Randomizer.Randomize(bank, rolled);
+
 foreach (var (info, value) in overrides)
 {
     bank.Set(info.Id, value);
@@ -91,6 +144,10 @@ foreach (var (info, value) in overrides)
 }
 
 engine.Prepare(sampleRate, block);
+if (seed is { } start)
+    engine.Reset(start);
+
+PrintPatch(bank, pick, tap, seed);
 
 var total = (int)(seconds * sampleRate);
 var left = new float[total];
@@ -104,6 +161,20 @@ for (var remaining = (int)(preroll * sampleRate); remaining > 0; remaining -= bl
     engine.Process(scratchLeft, scratchRight, 0, Math.Min(block, remaining));
 
 changes.Sort((x, y) => x.Seconds.CompareTo(y.Seconds));
+foreach (var ramp in ramps)
+{
+    ramp.First = (int)(ramp.From * sampleRate);
+    ramp.Last = Math.Max(ramp.First, (int)(ramp.To * sampleRate));
+}
+
+// Where each marker is when the file starts: the middle of its orbit.
+var home = new float[ParameterTable.VoiceCount * ParameterTable.VoiceAxisCount];
+for (var k = 0; k < home.Length; k++)
+    home[k] = bank.Get(ParamId.Voice1X + k);
+
+if (orbit > 0)
+    Console.WriteLine(FormattableString.Invariant($"Orbit : every marker circles its place, {orbit:0.00} of the field away, on loops of 9 to 34 s"));
+
 var next = 0;
 for (var pos = 0; pos < total;)
 {
@@ -118,6 +189,52 @@ for (var pos = 0; pos < total;)
     var length = Math.Min(block, total - pos);
     if (next < changes.Count)
         length = Math.Min(length, (int)(changes[next].Seconds * sampleRate) - pos);
+
+    // Each marker goes round its own figure: across in one time, up and down in a longer one,
+    // and no two markers in the same times, so the eight never line up twice the same way.
+    if (orbit > 0)
+    {
+        var t = (double)pos / sampleRate;
+        for (var v = 0; v < ParameterTable.VoiceCount; v++)
+        {
+            var across = OrbitBaseSeconds + OrbitStepSeconds * v;
+            bank.Set(ParameterTable.Voice(v, VoiceAxis.X), (float)(home[2 * v] + orbit * Math.Sin(2.0 * Math.PI * t / across)));
+            bank.Set(ParameterTable.Voice(v, VoiceAxis.Y), (float)(home[2 * v + 1] + orbit * Math.Sin(2.0 * Math.PI * t / (across * OrbitRatio))));
+        }
+
+        length = Math.Min(length, RampStep);
+    }
+
+    // A ramp is a new value every few samples: fine enough that the engine's own glides make a line of it.
+    foreach (var ramp in ramps)
+    {
+        if (ramp.Done)
+            continue;
+
+        if (pos < ramp.First)
+        {
+            length = Math.Min(length, ramp.First - pos);
+            continue;
+        }
+
+        if (!ramp.Started)
+        {
+            ramp.Started = true;
+            ramp.Start = bank.Get(ramp.Info.Id);
+            Console.WriteLine(FormattableString.Invariant($"{ramp.From,5:0.00}-{ramp.To:0.00} s: {ramp.Info.Name} {ramp.Info.Format(ramp.Start)} -> {ramp.Info.Format(ramp.Target)}"));
+        }
+
+        if (pos >= ramp.Last)
+        {
+            bank.Set(ramp.Info.Id, ramp.Target);
+            ramp.Done = true;
+            continue;
+        }
+
+        var along = (pos - ramp.First) / (double)(ramp.Last - ramp.First);
+        bank.Set(ramp.Info.Id, (float)(ramp.Start + (ramp.Target - ramp.Start) * along));
+        length = Math.Min(length, Math.Min(RampStep, ramp.Last - pos));
+    }
 
     engine.Process(left, right, pos, length);
     pos += length;
@@ -178,6 +295,41 @@ static void DumpParameters()
     Console.WriteLine($"{ParameterTable.Count} parameters, {ParameterTable.All.Count(p => p.CanDrift)} of them can drift.");
 }
 
+// The patch as the mapper reads it at the start of the render: the six rings, then what each voice gets from them.
+static void PrintPatch(ParameterBank bank, PickMode pick, ModulationTap tap, ulong? seed)
+{
+    var inv = CultureInfo.InvariantCulture;
+    var values = new float[bank.Count];
+    bank.CopyTo(values);
+    var map = new VoiceMap();
+    RingMapper.Map(values, pick, map);
+
+    Console.WriteLine($"Patch : {(seed is { } s ? $"seed {s}" : "init")}, pick {pick.ToString().ToLowerInvariant()}, tap {tap.ToString().ToLowerInvariant()}");
+    Console.Write("Rings :");
+    foreach (var ring in Enum.GetValues<RingId>())
+    {
+        var position = ParameterTable.Get(ParameterTable.Ring(ring, RingPart.Position));
+        var spread = ParameterTable.Get(ParameterTable.Ring(ring, RingPart.Spread));
+        Console.Write($"  {ring.ToString().ToUpperInvariant()} {position.Format(values[position.Index])} / {(values[spread.Index] > 0f ? "+" : "")}{spread.Format(values[spread.Index])}");
+    }
+
+    Console.WriteLine();
+    Console.WriteLine(string.Create(inv, $"Depth : pitch {map.FmDepth:0.00}, level {map.AmDepth:0.00}"));
+    Console.WriteLine("Voice     x     y   pitch          delay     cutoff  hears    pan");
+    for (var v = 0; v < ParameterTable.VoiceCount; v++)
+    {
+        var note = (int)ConatusEngine.VoiceNote(map.Semitones[v]);
+        var name = $"{ParameterTable.RootNotes[(note % 12 + 12) % 12]}{note / 12 - 1}";
+        var offset = note - (int)ConatusEngine.HeldNote;
+        var pitch = $"{name} ({offset.ToString("+0;-0;0", inv)} st)";
+        var delay = map.DelaySeconds[v] < 1f ? (map.DelaySeconds[v] * 1000f).ToString("0.0", inv) + " ms" : map.DelaySeconds[v].ToString("0.00", inv) + " s";
+        var cutoff = map.CutoffHz[v] >= 1000f ? (map.CutoffHz[v] / 1000f).ToString("0.00", inv) + " kHz" : map.CutoffHz[v].ToString("0", inv) + " Hz";
+        var x = values[(int)ParameterTable.Voice(v, VoiceAxis.X)];
+        var y = values[(int)ParameterTable.Voice(v, VoiceAxis.Y)];
+        Console.WriteLine(string.Create(inv, $"  {v + 1}    {x:0.00}  {y:0.00}   {pitch,-13} {delay,9} {cutoff,10}  {map.Source[v] + 1,5}  {map.Pan[v],5:+0.00;-0.00;0.00}"));
+    }
+}
+
 // A raised-cosine ramp at each end of the file; the engine has no envelope of its own yet.
 static void Fade(float[] l, float[] r, int frames)
 {
@@ -196,7 +348,8 @@ static void Fade(float[] l, float[] r, int frames)
 static void Analyze(float[] l, float[] r, int sampleRate)
 {
     var peak = 0f;
-    double sumSq = 0, sumL = 0, sumR = 0;
+    var step = 0f;
+    double sumSq = 0, sumL = 0, sumR = 0, sumStep = 0, sumMid = 0, sumSide = 0;
     var finite = true;
     for (var i = 0; i < l.Length; i++)
     {
@@ -210,6 +363,17 @@ static void Analyze(float[] l, float[] r, int sampleRate)
         sumSq += (double)l[i] * l[i] + (double)r[i] * r[i];
         sumL += l[i];
         sumR += r[i];
+        var mid = 0.5 * (l[i] + r[i]);
+        var side = 0.5 * (l[i] - r[i]);
+        sumMid += mid * mid;
+        sumSide += side * side;
+        if (i > 0)
+        {
+            double dl = l[i] - l[i - 1], dr = r[i] - r[i - 1];
+            sumStep += dl * dl + dr * dr;
+            step = MathF.Max(step, MathF.Max(MathF.Abs((float)dl), MathF.Abs((float)dr)));
+        }
+
         if (!float.IsFinite(l[i]) || !float.IsFinite(r[i]))
             finite = false;
     }
@@ -217,6 +381,16 @@ static void Analyze(float[] l, float[] r, int sampleRate)
     var frames = Math.Max(1, l.Length);
     var rms = Math.Sqrt(sumSq / (2.0 * frames));
     Console.WriteLine(FormattableString.Invariant($"Stats : peak={peak:F4}  rms={rms:F5}  dc={sumL / frames:+0.00000;-0.00000;0.00000}/{sumR / frames:+0.00000;-0.00000;0.00000}  finite={finite}"));
+
+    // Four numbers for what the ear would notice first. Bright: the frequency of the sine that
+    // moves as much from sample to sample as this sound does at its level. Motion: how far the
+    // level strays, counted in tenths of a second. Width: how much of the sound differs between
+    // the channels (0 = mono, 1 = as much side as middle). Step: the largest move from one
+    // sample to the next - a click shows up here as a step the steady sound never makes.
+    var ratio = sumSq > 0 ? Math.Sqrt(sumStep / sumSq) : 0.0;
+    var bright = sampleRate / Math.PI * Math.Asin(Math.Min(1.0, 0.5 * ratio));
+    var width = sumMid > 0 ? Math.Sqrt(sumSide / sumMid) : 0.0;
+    Console.WriteLine(FormattableString.Invariant($"Tone  : bright={bright:0} Hz  motion={LevelMotionDb(l, r, sampleRate / 10):0.00} dB  width={width:0.00}  step={step:0.0000}"));
 
     var win = sampleRate;
     Console.Write("Level : ");
@@ -235,4 +409,43 @@ static void Analyze(float[] l, float[] r, int sampleRate)
     }
 
     Console.WriteLine("(1 s RMS windows)");
+}
+
+// The standard deviation, in decibels, of the level measured over consecutive windows.
+static double LevelMotionDb(float[] l, float[] r, int window)
+{
+    var levels = new List<double>();
+    for (var start = 0; start + window <= l.Length; start += window)
+    {
+        var s = 0.0;
+        for (var i = start; i < start + window; i++)
+            s += (double)l[i] * l[i] + (double)r[i] * r[i];
+
+        levels.Add(10.0 * Math.Log10(s / (2.0 * window) + 1e-12));
+    }
+
+    // The first and the last window hold the file's fades.
+    if (levels.Count < 4)
+        return 0.0;
+
+    levels.RemoveAt(levels.Count - 1);
+    levels.RemoveAt(0);
+    var mean = levels.Average();
+
+    return Math.Sqrt(levels.Sum(x => (x - mean) * (x - mean)) / levels.Count);
+}
+
+/// <summary>One <c>--ramp</c>: a parameter moved in a straight line between two times of the file.</summary>
+internal sealed class Ramp(double from, double to, ParamInfo info, float target)
+{
+    public double From { get; } = from;
+    public double To { get; } = to;
+    public ParamInfo Info { get; } = info;
+    public float Target { get; } = target;
+
+    public int First { get; set; }
+    public int Last { get; set; }
+    public float Start { get; set; }
+    public bool Started { get; set; }
+    public bool Done { get; set; }
 }

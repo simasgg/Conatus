@@ -11,7 +11,7 @@ namespace Conatus.Dsp.Shared;
 /// <see cref="System.Random"/> is never used in the engine: it is not guaranteed stable across
 /// runtimes and cannot be reseeded in place.
 /// </summary>
-internal sealed class Xoshiro128
+public sealed class Xoshiro128
 {
     private uint s0, s1, s2, s3;
 
