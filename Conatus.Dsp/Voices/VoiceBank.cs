@@ -104,6 +104,17 @@ public sealed class VoiceBank
         unit.SetPan(pan);
     }
 
+    /// <summary>
+    /// Puts every voice's pitch on its target at once. The pitch's glide is there for a ring that
+    /// turns and a marker that moves; a newly played note starts on its pitch. Nothing clicks:
+    /// the waves carry on unbroken at their new speed.
+    /// </summary>
+    public void SnapPitch()
+    {
+        for (var v = 0; v < voices.Length; v++)
+            voices[v].SnapFrequency();
+    }
+
     /// <summary>Which voice <paramref name="voice"/> listens to. A change crossfades.</summary>
     /// <param name="voice">The listener, 0 = voice 1 ... 7 = voice 8.</param>
     /// <param name="source">The voice it listens to, counted the same way.</param>

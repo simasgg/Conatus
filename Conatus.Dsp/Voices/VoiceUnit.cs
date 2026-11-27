@@ -75,6 +75,8 @@ internal sealed class VoiceUnit
 
     public void SetFrequency(float hz) => oscillator.SetFrequency(hz);
 
+    public void SnapFrequency() => oscillator.SnapFrequency();
+
     public void SetDelayTime(float seconds) => delay.SetTime(seconds);
 
     public void SetCutoff(float hz) => filter.SetCutoff(hz);

@@ -2,6 +2,8 @@ using Conatus.Dsp.Voices;
 using Conatus.Engine;
 using Conatus.Engine.Mapping;
 using Conatus.Engine.Parameters;
+using Conatus.Engine.Playing;
+using Conatus.Engine.Scales;
 
 namespace Conatus.Tests;
 
@@ -9,15 +11,25 @@ namespace Conatus.Tests;
 /// The guarantees of the whole engine: allocation-free rendering, a render that does not depend
 /// on how it is cut into blocks, a <c>Process</c> that writes exactly the range it was given, the
 /// same pitches at every sample rate, rings and markers that are heard, a seed that is a render,
-/// and a minute of output that stays finite, inside full scale and free of DC.
+/// and a minute of output that stays finite, inside full scale and free of DC. Most of these are
+/// about the voices, so they are heard as a drone: Hold keeps the gate open, and at full sustain
+/// the envelope adds nothing once its attack is over. What the keys do is in
+/// <see cref="PlayingTests"/>.
 /// </summary>
 public class EngineTests
 {
     private const int SampleRate = 48000;
 
+    private static void Drone(ConatusEngine engine)
+    {
+        engine.Parameters.Set(ParamId.Hold, true);
+        engine.Parameters.Set(ParamId.Sustain, 1f);
+    }
+
     private static ConatusEngine Make(ulong seed = 1, int sampleRate = SampleRate)
     {
         var engine = new ConatusEngine();
+        Drone(engine);
         engine.Prepare(sampleRate, 512);
         engine.Reset(seed);
 
@@ -53,9 +65,11 @@ public class EngineTests
         var binHz = (double)rate / fftSize;
 
         // No spread and no modulation: all eight voices on one pitch, the ring's position. In
-        // the middle of the ring that is the held note, C3, and a quarter of the ring further
-        // it is an octave above, whatever the rate: a wrong rate anywhere would move them.
+        // the middle of the ring that is the note the instrument starts on, C3, and a quarter of
+        // the ring further it is an octave above, whatever the rate: a wrong rate anywhere would
+        // move them.
         var engine = new ConatusEngine();
+        Drone(engine);
         engine.Parameters.Set(ParamId.PitchSpread, 0f);
         engine.Parameters.Set(ParamId.DepthPosition, 0f);
         engine.Parameters.Set(ParamId.DepthSpread, 0f);
@@ -73,20 +87,10 @@ public class EngineTests
     }
 
     [Fact]
-    public void A_Voice_Sounds_On_The_Nearest_Semitone()
-    {
-        Assert.Equal(48f, ConatusEngine.VoiceNote(0f));
-        Assert.Equal(48f, ConatusEngine.VoiceNote(0.49f));
-        Assert.Equal(49f, ConatusEngine.VoiceNote(0.5f));
-        Assert.Equal(47f, ConatusEngine.VoiceNote(-0.51f));
-        Assert.Equal(72f, ConatusEngine.VoiceNote(24f));
-        Assert.Equal(24f, ConatusEngine.VoiceNote(-24f));
-    }
-
-    [Fact]
     public void Process_Does_Not_Allocate()
     {
         var engine = Make();
+        engine.UserScale = new Scale("Seven equal steps", Enumerable.Range(0, 7).Select(i => 1200f * i / 7f));
         var l = new float[512];
         var r = new float[512];
 
@@ -96,6 +100,28 @@ public class EngineTests
             var before = GC.GetAllocatedBytesForCurrentThread();
             for (var k = 0; k < 1000; k++)
             {
+                // Keys going down and up, tied and not, the bend and the wheel moving, every
+                // scale of the list in every root, Hold on and off, the envelope's times changing.
+                if ((k & 3) == 0)
+                    engine.Midi.NoteOn(36 + (k * 7 & 31), 100);
+
+                if ((k & 7) == 5)
+                    engine.Midi.NoteOff(36 + ((k - 1) * 7 & 31));
+
+                if ((k & 63) == 63)
+                    engine.Midi.AllNotesOff();
+
+                engine.Midi.PitchBend(k * 37 & 16383);
+                engine.Midi.ControlChange(1, k & 127);
+                engine.Parameters.Set(ParamId.Scale, k % ParameterTable.Scales.Count);
+                engine.Parameters.Set(ParamId.ScaleRoot, k % 12);
+                engine.Parameters.Set(ParamId.TuningA4, (k & 1) == 0 ? 440f : 432f);
+                engine.Parameters.Set(ParamId.Hold, (k & 32) != 0);
+                engine.Parameters.Set(ParamId.Glide, (k & 16) == 0 ? 0f : 0.05f);
+                engine.Parameters.Set(ParamId.Attack, (k & 2) == 0 ? 0.001f : 0.02f);
+                engine.Parameters.Set(ParamId.Decay, (k & 4) == 0 ? 0.01f : 0.2f);
+                engine.Parameters.Set(ParamId.Sustain, (k & 8) == 0 ? 0.3f : 0.9f);
+                engine.Parameters.Set(ParamId.Release, (k & 1) == 0 ? 0.005f : 0.5f);
                 engine.Parameters.Set(ParamId.PulseWidth, (k & 1) == 0 ? 0.3f : 0.6f);
                 engine.Parameters.Set(ParamId.Resonance, (k & 2) == 0 ? 0.1f : 0.9f);
                 engine.Parameters.Set(ParamId.DelayFeedback, (k & 4) == 0 ? 0f : 0.9f);
@@ -118,40 +144,88 @@ public class EngineTests
     [Fact]
     public void Render_Is_BlockSize_Invariant()
     {
-        const int n = SampleRate * 2;
-        const int half = n / 2;
+        const int steps = 8;
+        const int stepLength = 12345;
+        const int n = steps * stepLength;
 
-        // Halfway through, every live parameter jumps - the rings and the markers to a rolled
-        // patch - so the glides and the crossfades between sources are compared too. The jump
-        // falls between two calls in both renders: a parameter can only change between calls.
-        static void Jump(ConatusEngine engine)
+        // A phrase with everything in it that glides, fades or is timed: a note struck, a second
+        // tied to it and bent, the first coming back, every live parameter jumping to a rolled
+        // patch on another scale - so the crossfades between sources are compared too - the
+        // release, a note struck into the release, and Hold taking over from the key. Each
+        // step falls between two calls in both renders - what changes can only change between
+        // calls - and all but the first between two of the engine's ticks.
+        static void Play(ConatusEngine engine, int step)
         {
-            Randomizer.Randomize(engine.Parameters, 5);
-            engine.Parameters.Set(ParamId.PulseWidth, 0.2f);
-            engine.Parameters.Set(ParamId.Resonance, 0.8f);
-            engine.Parameters.Set(ParamId.DelayFeedback, 0.9f);
+            switch (step)
+            {
+                case 0:
+                    engine.Midi.NoteOn(48, 100);
+                    break;
+                case 1:
+                    engine.Midi.NoteOn(55, 90);
+                    engine.Midi.PitchBend(12000);
+                    break;
+                case 2:
+                    engine.Midi.NoteOff(55);
+                    break;
+                case 3:
+                    Randomizer.Randomize(engine.Parameters, 5);
+                    engine.Parameters.Set(ParamId.PulseWidth, 0.2f);
+                    engine.Parameters.Set(ParamId.Resonance, 0.8f);
+                    engine.Parameters.Set(ParamId.DelayFeedback, 0.9f);
+                    engine.Parameters.Set(ParamId.Scale, 13);
+                    engine.Parameters.Set(ParamId.Release, 0.2f);
+                    break;
+                case 4:
+                    engine.Midi.NoteOff(48);
+                    engine.Midi.PitchBend(MidiInput.BendCentre);
+                    break;
+                case 5:
+                    engine.Midi.NoteOn(62, 127);
+                    break;
+                case 6:
+                    engine.Parameters.Set(ParamId.Hold, true);
+                    engine.Midi.NoteOff(62);
+                    break;
+                default:
+                    engine.Midi.NoteOn(50, 60);
+                    engine.Parameters.Set(ParamId.Hold, false);
+                    break;
+            }
         }
 
-        var whole = Make(7);
+        static ConatusEngine Start()
+        {
+            var engine = new ConatusEngine();
+            engine.Parameters.Set(ParamId.Glide, 0.15f);
+            engine.Prepare(SampleRate, 512);
+            engine.Reset(7);
+
+            return engine;
+        }
+
+        var whole = Start();
         var oneL = new float[n];
         var oneR = new float[n];
-        whole.Process(oneL, oneR, 0, half);
-        Jump(whole);
-        whole.Process(oneL, oneR, half, n - half);
+        for (var step = 0; step < steps; step++)
+        {
+            Play(whole, step);
+            whole.Process(oneL, oneR, step * stepLength, stepLength);
+        }
 
-        var engine = Make(7);
+        var engine = Start();
         var blkL = new float[n];
         var blkR = new float[n];
         int[] blocks = [1, 32, 512, 7, 333, 1024, 17, 31, 64];
         int pos = 0, bi = 0;
         while (pos < n)
         {
-            var limit = pos < half ? half : n;
-            var len = Math.Min(blocks[bi++ % blocks.Length], limit - pos);
+            if (pos % stepLength == 0)
+                Play(engine, pos / stepLength);
+
+            var len = Math.Min(blocks[bi++ % blocks.Length], stepLength - pos % stepLength);
             engine.Process(blkL, blkR, pos, len);
             pos += len;
-            if (pos == half)
-                Jump(engine);
         }
 
         for (var i = 0; i < n; i++)
@@ -160,7 +234,9 @@ public class EngineTests
             Assert.True(oneR[i] == blkR[i], $"R differs at {i}: one-shot={oneR[i]} blocked={blkR[i]}");
         }
 
-        Assert.NotEqual(Rms(oneL[..half]), Rms(oneL[half..]));
+        // Every step is heard: none of the eight sounds like the one before it.
+        for (var step = 1; step < steps; step++)
+            Assert.NotEqual(Rms(oneL[((step - 1) * stepLength)..(step * stepLength)]), Rms(oneL[(step * stepLength)..((step + 1) * stepLength)]));
     }
 
     [Fact]
@@ -216,6 +292,7 @@ public class EngineTests
         // themselves, and once with every voice bending the next one's pitch and level as far
         // as the depth ring goes.
         var engine = new ConatusEngine();
+        Drone(engine);
         engine.Parameters.Set(ParamId.PulseWidth, 0.05f);
         engine.Parameters.Set(ParamId.Resonance, 1f);
         engine.Parameters.Set(ParamId.DelayFeedback, 0.99f);
@@ -257,6 +334,9 @@ public class EngineTests
     [InlineData(ParamId.WidthSpread, -0.5f)]
     [InlineData(ParamId.Voice3X, 0.1f)]
     [InlineData(ParamId.Voice3Y, 0.9f)]
+    [InlineData(ParamId.Sustain, 0.3f)]
+    [InlineData(ParamId.Scale, 1f)]
+    [InlineData(ParamId.TuningA4, 452f)]
     public void The_Rings_The_Markers_And_The_Voice_Parameters_Are_Live(ParamId id, float value)
     {
         var (plain, _) = Render(Make(), SampleRate);
@@ -294,6 +374,7 @@ public class EngineTests
     {
         var engine = new ConatusEngine { Pick = pick, Tap = tap };
         Randomizer.Randomize(engine.Parameters, seed);
+        Drone(engine);
         engine.Prepare(SampleRate, 512);
         engine.Reset(seed);
 

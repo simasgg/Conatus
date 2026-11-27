@@ -4,6 +4,8 @@ using Conatus.Dsp.Voices;
 using Conatus.Engine;
 using Conatus.Engine.Mapping;
 using Conatus.Engine.Parameters;
+using Conatus.Engine.Playing;
+using Conatus.Engine.Scales;
 using Conatus.TestHarness;
 
 // Offline render harness: the engine -> WAV, no GUI, no DAW.
@@ -11,6 +13,11 @@ using Conatus.TestHarness;
 //     --seconds <n>        length to render (default 10)
 //     --rate <hz>          sample rate (default 48000)
 //     --block <n>          block size the render is cut into (default 512)
+//     --midi <path>        play a standard MIDI file into the engine: notes, pitch bend,
+//                          controllers, pressure. Its start is the file's start
+//     --note <n>           without a MIDI file one key is held from before the run-up to the end
+//                          of the file: this one, as a number or a name (default C3, 48)
+//     --scl <path>         read a Scala file as the user scale and select it
 //     --seed <n>           roll the rings and the markers from this seed, and start the voices
 //                          from it; without it the init patch is rendered
 //     --set <Name=Value>   override one parameter (enum name or display name; repeatable). A bare
@@ -49,6 +56,9 @@ var pick = PickMode.Projected;
 var tap = ModulationTap.Voice;
 var orbit = 0.0;
 ulong? seed = null;
+string? midiPath = null;
+string? scalaPath = null;
+var heldNote = ConatusEngine.DefaultNote;
 var dumpParams = false;
 
 for (var i = 0; i < args.Length; i++)
@@ -71,6 +81,18 @@ for (var i = 0; i < args.Length; i++)
         seed = ulong.Parse(args[++i], CultureInfo.InvariantCulture);
     else if (Is(a, "--orbit") && hasValue)
         orbit = double.Parse(args[++i], CultureInfo.InvariantCulture);
+    else if (Is(a, "--midi") && hasValue)
+        midiPath = Path.GetFullPath(args[++i]);
+    else if (Is(a, "--scl") && hasValue)
+        scalaPath = Path.GetFullPath(args[++i]);
+    else if (Is(a, "--note") && hasValue)
+    {
+        if (!TryReadNote(args[++i], out heldNote))
+        {
+            Console.WriteLine($"--note takes a MIDI note number or a name such as C3 or F#2, not '{args[i]}'.");
+            return 1;
+        }
+    }
     else if (Is(a, "--pick") && hasValue)
     {
         if (!Enum.TryParse(args[++i], true, out pick))
@@ -137,17 +159,63 @@ var bank = engine.Parameters;
 if (seed is { } rolled)
     Randomizer.Randomize(bank, rolled);
 
+if (scalaPath is not null)
+{
+    try
+    {
+        engine.UserScale = ScalaParser.ParseFile(scalaPath);
+    }
+    catch (Exception e) when (e is FormatException or IOException or UnauthorizedAccessException)
+    {
+        Console.WriteLine($"Cannot read {scalaPath}: {e.Message}");
+        return 1;
+    }
+
+    bank.Set(ParamId.Scale, ParameterTable.Scales.Count - 1);
+}
+
+var midiEvents = new List<(int Frame, TimedMidi Message)>();
+if (midiPath is not null)
+{
+    try
+    {
+        foreach (var message in MidiFile.Read(midiPath))
+            midiEvents.Add(((int)Math.Min(int.MaxValue, message.Seconds * sampleRate), message));
+    }
+    catch (Exception e) when (e is FormatException or IOException or UnauthorizedAccessException)
+    {
+        Console.WriteLine($"Cannot read {midiPath}: {e.Message}");
+        return 1;
+    }
+}
+
 foreach (var (info, value) in overrides)
 {
     bank.Set(info.Id, value);
     Console.WriteLine($"Set   : {info.Name} = {info.Format(bank.Get(info.Id))}");
 }
 
+// With no MIDI file to play, a key goes down before the engine starts and stays down: the
+// envelope has long settled when the file begins, and what is heard is the patch itself.
+var firstNote = heldNote;
+if (midiPath is null)
+{
+    engine.Midi.NoteOn(heldNote, 100);
+}
+else
+{
+    var notes = midiEvents.Where(e => e.Message.Kind == MidiKind.NoteOn).Select(e => e.Message.Data1).ToList();
+    firstNote = notes.Count > 0 ? notes[0] : ConatusEngine.DefaultNote;
+    var last = midiEvents.Count > 0 ? midiEvents[^1].Message.Seconds : 0.0;
+    Console.WriteLine(FormattableString.Invariant($"MIDI  : {midiPath}  ({midiEvents.Count} messages, {notes.Count} notes, the last at {last:0.00} s)"));
+    Console.WriteLine($"Notes : {string.Join(" ", notes.Take(32).Select(n => NoteName(n)))}{(notes.Count > 32 ? " ..." : "")}");
+}
+
 engine.Prepare(sampleRate, block);
 if (seed is { } start)
     engine.Reset(start);
 
-PrintPatch(bank, pick, tap, seed);
+PrintPatch(engine, pick, tap, seed, firstNote, midiPath is null ? "held" : "MIDI file's first");
 
 var total = (int)(seconds * sampleRate);
 var left = new float[total];
@@ -176,6 +244,7 @@ if (orbit > 0)
     Console.WriteLine(FormattableString.Invariant($"Orbit : every marker circles its place, {orbit:0.00} of the field away, on loops of 9 to 34 s"));
 
 var next = 0;
+var nextMidi = 0;
 for (var pos = 0; pos < total;)
 {
     for (; next < changes.Count && (int)(changes[next].Seconds * sampleRate) <= pos; next++)
@@ -185,10 +254,17 @@ for (var pos = 0; pos < total;)
         Console.WriteLine(FormattableString.Invariant($"At {at,5:0.00} s: {info.Name} = {info.Format(bank.Get(info.Id))}"));
     }
 
-    // A block ends where the next change begins, so a change lands on its sample in any block size.
+    for (; nextMidi < midiEvents.Count && midiEvents[nextMidi].Frame <= pos; nextMidi++)
+        Send(engine.Midi, midiEvents[nextMidi].Message);
+
+    // A block ends where the next change or the next MIDI message begins, so each lands on its
+    // sample in any block size.
     var length = Math.Min(block, total - pos);
     if (next < changes.Count)
         length = Math.Min(length, (int)(changes[next].Seconds * sampleRate) - pos);
+
+    if (nextMidi < midiEvents.Count)
+        length = Math.Min(length, midiEvents[nextMidi].Frame - pos);
 
     // Each marker goes round its own figure: across in one time, up and down in a longer one,
     // and no two markers in the same times, so the eight never line up twice the same way.
@@ -252,6 +328,70 @@ return 0;
 
 static bool Is(string arg, string name) => arg.Equals(name, StringComparison.OrdinalIgnoreCase);
 
+static void Send(MidiInput midi, TimedMidi message)
+{
+    switch (message.Kind)
+    {
+        case MidiKind.NoteOn:
+            midi.NoteOn(message.Data1, message.Data2);
+            break;
+        case MidiKind.NoteOff:
+            midi.NoteOff(message.Data1);
+            break;
+        case MidiKind.PitchBend:
+            midi.PitchBend(message.Data1);
+            break;
+        case MidiKind.ControlChange:
+            midi.ControlChange(message.Data1, message.Data2);
+            break;
+        case MidiKind.Aftertouch:
+            midi.ChannelAftertouch(message.Data1);
+            break;
+    }
+}
+
+// A MIDI note number, or a name: a letter, an optional # or b, and the octave, with C4 = 60.
+static bool TryReadNote(string text, out int note)
+{
+    if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out note))
+        return note is >= 0 and <= 127;
+
+    note = 0;
+    var name = text.Trim();
+    var letter = name.Length > 0 ? "C D EF G A B".IndexOf(char.ToUpperInvariant(name[0])) : -1;
+    if (letter < 0)
+        return false;
+
+    var rest = name[1..];
+    if (rest.StartsWith('#'))
+    {
+        letter++;
+        rest = rest[1..];
+    }
+    else if (rest.StartsWith('b'))
+    {
+        letter--;
+        rest = rest[1..];
+    }
+
+    if (!int.TryParse(rest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var octave))
+        return false;
+
+    note = (octave + 1) * 12 + letter;
+
+    return note is >= 0 and <= 127;
+}
+
+// The nearest key's name, and how many cents the pitch lies from it when it is not on a key.
+static string NoteName(float note)
+{
+    var key = (int)MathF.Round(note);
+    var cents = (note - key) * 100f;
+    var name = $"{ParameterTable.RootNotes[(key % 12 + 12) % 12]}{(int)Math.Floor(key / 12.0) - 1}";
+
+    return MathF.Abs(cents) < 0.05f ? name : $"{name} {cents.ToString("+0.0;-0.0", CultureInfo.InvariantCulture)} ct";
+}
+
 // "Name=Value": a bare number is the stored value, anything else is read as the panel shows it.
 static bool TryReadAssignment(string text, out ParamInfo info, out float value)
 {
@@ -295,16 +435,24 @@ static void DumpParameters()
     Console.WriteLine($"{ParameterTable.Count} parameters, {ParameterTable.All.Count(p => p.CanDrift)} of them can drift.");
 }
 
-// The patch as the mapper reads it at the start of the render: the six rings, then what each voice gets from them.
-static void PrintPatch(ParameterBank bank, PickMode pick, ModulationTap tap, ulong? seed)
+// The patch as the mapper reads it at the start of the render: how it is played, the six rings,
+// then what each voice gets from them on one note.
+static void PrintPatch(ConatusEngine engine, PickMode pick, ModulationTap tap, ulong? seed, int note, string noteIs)
 {
     var inv = CultureInfo.InvariantCulture;
+    var bank = engine.Parameters;
     var values = new float[bank.Count];
     bank.CopyTo(values);
     var map = new VoiceMap();
     RingMapper.Map(values, pick, map);
+    var scale = engine.ActiveScale;
+    var root = bank.GetInt(ParamId.ScaleRoot);
+
+    string Shown(ParamId id) => ParameterTable.Get(id).Format(values[(int)id]);
 
     Console.WriteLine($"Patch : {(seed is { } s ? $"seed {s}" : "init")}, pick {pick.ToString().ToLowerInvariant()}, tap {tap.ToString().ToLowerInvariant()}");
+    Console.WriteLine($"Scale : {scale.Name} in {ParameterTable.RootNotes[root]} ({scale.DegreesCents.Count} pitches every {scale.PeriodCents.ToString("0.#", inv)} ct), A4 {Shown(ParamId.TuningA4)}; the {noteIs} note is {NoteName(note)}");
+    Console.WriteLine($"Play  : attack {Shown(ParamId.Attack)}, decay {Shown(ParamId.Decay)}, sustain {Shown(ParamId.Sustain)}, release {Shown(ParamId.Release)}, glide {Shown(ParamId.Glide)}, hold {Shown(ParamId.Hold).ToLowerInvariant()}, bend {Shown(ParamId.BendRange)}");
     Console.Write("Rings :");
     foreach (var ring in Enum.GetValues<RingId>())
     {
@@ -315,22 +463,21 @@ static void PrintPatch(ParameterBank bank, PickMode pick, ModulationTap tap, ulo
 
     Console.WriteLine();
     Console.WriteLine(string.Create(inv, $"Depth : pitch {map.FmDepth:0.00}, level {map.AmDepth:0.00}"));
-    Console.WriteLine("Voice     x     y   pitch          delay     cutoff  hears    pan");
+    Console.WriteLine("Voice     x     y   pitch                      delay     cutoff  hears    pan");
     for (var v = 0; v < ParameterTable.VoiceCount; v++)
     {
-        var note = (int)ConatusEngine.VoiceNote(map.Semitones[v]);
-        var name = $"{ParameterTable.RootNotes[(note % 12 + 12) % 12]}{note / 12 - 1}";
-        var offset = note - (int)ConatusEngine.HeldNote;
-        var pitch = $"{name} ({offset.ToString("+0;-0;0", inv)} st)";
+        var sounds = scale.Quantize(note + map.Semitones[v], root);
+        var pitch = $"{NoteName(sounds)} ({(sounds - note).ToString("+0.##;-0.##;0", inv)} st)";
         var delay = map.DelaySeconds[v] < 1f ? (map.DelaySeconds[v] * 1000f).ToString("0.0", inv) + " ms" : map.DelaySeconds[v].ToString("0.00", inv) + " s";
         var cutoff = map.CutoffHz[v] >= 1000f ? (map.CutoffHz[v] / 1000f).ToString("0.00", inv) + " kHz" : map.CutoffHz[v].ToString("0", inv) + " Hz";
         var x = values[(int)ParameterTable.Voice(v, VoiceAxis.X)];
         var y = values[(int)ParameterTable.Voice(v, VoiceAxis.Y)];
-        Console.WriteLine(string.Create(inv, $"  {v + 1}    {x:0.00}  {y:0.00}   {pitch,-13} {delay,9} {cutoff,10}  {map.Source[v] + 1,5}  {map.Pan[v],5:+0.00;-0.00;0.00}"));
+        Console.WriteLine(string.Create(inv, $"  {v + 1}    {x:0.00}  {y:0.00}   {pitch,-25} {delay,9} {cutoff,10}  {map.Source[v] + 1,5}  {map.Pan[v],5:+0.00;-0.00;0.00}"));
     }
 }
 
-// A raised-cosine ramp at each end of the file; the engine has no envelope of its own yet.
+// A raised-cosine ramp at each end of the file: a key held to the end, or a tail longer than the
+// file, would otherwise be cut off square.
 static void Fade(float[] l, float[] r, int frames)
 {
     frames = Math.Min(frames, l.Length / 2);

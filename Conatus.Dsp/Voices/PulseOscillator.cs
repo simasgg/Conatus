@@ -87,6 +87,9 @@ internal sealed class PulseOscillator
 
     public void SetFrequency(float hz) => frequency.Target = DspHelper.Clamp(hz, 0f, MaxFrequencyHz);
 
+    /// <summary>Puts the frequency on its target without the glide. The wave itself carries on unbroken: only its speed changes.</summary>
+    public void SnapFrequency() => frequency.Snap();
+
     public void SetWidth(float value) => width.Target = DspHelper.Clamp(value, MinWidth, MaxWidth);
 
     /// <param name="fm">Added to 1 to scale the frequency: 0 leaves it alone, +1 doubles it, -1 stops it.</param>
