@@ -1,9 +1,12 @@
 using Conatus.Dsp.Envelopes;
+using Conatus.Dsp.Output;
+using Conatus.Dsp.Reverb;
 using Conatus.Dsp.Shared;
 using Conatus.Dsp.Voices;
 using Conatus.Engine.Mapping;
 using Conatus.Engine.Parameters;
 using Conatus.Engine.Playing;
+using Conatus.Engine.Presets;
 using Conatus.Engine.Scales;
 
 namespace Conatus.Engine;
@@ -30,8 +33,18 @@ namespace Conatus.Engine;
 /// </para>
 ///
 /// <para>
-/// So far the engine is the voices and the envelope. The reverb and the output chain are added
-/// by the following phase.
+/// Behind the envelope the sound passes the reverb, the two-band EQ, the volume and the mute,
+/// and last of all a limiter that lets nothing out above its ceiling. Each of them is out of
+/// the path, bit for bit, while it has nothing to do: the reverb at a mix of nothing, the EQ at
+/// 0 dB, the volume at 0 dB, the limiter under its ceiling.
+/// </para>
+///
+/// <para>
+/// A patch is taken out and put back as a <see cref="PresetState"/>, from any thread and while
+/// the engine sounds: the values land in the parameter bank and every block glides to them.
+/// <see cref="Morph"/> travels to a patch over a set time instead. What the audio thread cannot
+/// do itself - a roll of the randomizer allocates - it only asks for
+/// (<see cref="ConsumeRandomizeRequest"/>).
 /// </para>
 /// </summary>
 public sealed class ConatusEngine
@@ -44,6 +57,11 @@ public sealed class ConatusEngine
 
     private readonly VoiceBank voices = new();
     private readonly Adsr envelope = new();
+    private readonly PlateReverb reverb = new();
+    private readonly ShelfEq eq = new();
+    private readonly OutputStage output = new();
+    private readonly PeakLimiter limiter = new();
+    private readonly PresetMorph morph = new();
     private readonly PitchLayer pitch = new();
     private readonly VoiceMap map = new();
     private readonly Scale[] scales = [..Scale.BuiltIn];
@@ -56,6 +74,10 @@ public sealed class ConatusEngine
     private ulong seed = 1;
     private bool gateOpen;
     private float envelopeLevel;
+    private float limiterGain = 1f;
+    private bool limiterOn = true;
+    private int randomizeRequested;
+    private int snapshotVersion;
     private Scale? userScale;
 
     public ConatusEngine() => Prepare(DefaultSampleRate, 512);
@@ -90,6 +112,45 @@ public sealed class ConatusEngine
         set => Volatile.Write(ref userScale, value);
     }
 
+    /// <summary>
+    /// One flag per parameter, by its number: a locked parameter is left alone by the
+    /// randomizer. The flags belong to the thread that draws the panel; they travel with a patch.
+    /// </summary>
+    public bool[] Locks { get; } = new bool[ParameterTable.Count];
+
+    /// <summary>
+    /// The limiter at the end of the chain, on unless it is switched off here. A setting of the
+    /// setup, not of a patch: no preset holds it. Any thread may set it.
+    /// </summary>
+    public bool LimiterOn
+    {
+        get => Volatile.Read(ref limiterOn);
+        set => Volatile.Write(ref limiterOn, value);
+    }
+
+    /// <summary>How far the limiter held the sound down at the last control tick, in decibels; 0 while it has nothing to do.</summary>
+    public float LimiterReductionDb
+    {
+        get
+        {
+            var gain = Volatile.Read(ref limiterGain);
+
+            return gain < 1f ? -20f * MathF.Log10(gain) : 0f;
+        }
+    }
+
+    /// <summary>
+    /// Counts the times the whole patch was replaced at once - a preset applied, a roll of the
+    /// randomizer, a morph begun, stopped or arrived - and stays as it is for an edit of one
+    /// parameter. A host watches it to tell "everything is new" from "one control moved".
+    /// </summary>
+    public int SnapshotVersion => Volatile.Read(ref snapshotVersion);
+
+    public bool IsMorphing => morph.IsActive;
+
+    /// <summary>How far a morph has come, 0-1; 1 when none is running.</summary>
+    public float MorphProgress => morph.Progress;
+
     /// <summary>The scale the parameters select now.</summary>
     public Scale ActiveScale => ScaleAt(Parameters.GetInt(ParamId.Scale));
 
@@ -116,6 +177,10 @@ public sealed class ConatusEngine
         this.sampleRate = sampleRate <= 0 ? DefaultSampleRate : sampleRate;
         voices.Prepare(this.sampleRate);
         envelope.Prepare(this.sampleRate);
+        reverb.Prepare(this.sampleRate);
+        eq.Prepare(this.sampleRate);
+        output.Prepare(this.sampleRate);
+        limiter.Prepare(this.sampleRate);
         prepared = true;
         Reset();
     }
@@ -123,11 +188,12 @@ public sealed class ConatusEngine
     public void Reset() => Reset(seed);
 
     /// <summary>
-    /// Applies the current parameters without gliding, empties every voice, closes the envelope
-    /// and restarts every random source from <paramref name="seed"/>: two engines reset with the
-    /// same parameters, the same keys down and the same seed render the same samples. The keys
-    /// are the player's and are left as they are, so a key that is down, or Hold, opens the
-    /// envelope again from silence.
+    /// Applies the current parameters without gliding, empties every voice and the reverb, closes
+    /// the envelope and restarts every random source from <paramref name="seed"/> - the voices'
+    /// starting phases and the reverb's wander. Two engines reset with the same parameters, the
+    /// same keys down and the same seed render the same samples. The keys are the player's and
+    /// are left as they are, so a key that is down, or Hold, opens the envelope again from
+    /// silence.
     /// </summary>
     public void Reset(ulong seed)
     {
@@ -137,6 +203,11 @@ public sealed class ConatusEngine
         gateOpen = false;
         ControlTick();
         voices.Reset(seed);
+        reverb.Reset(seed);
+        eq.Reset();
+        output.Reset();
+        limiter.Clear();
+        Volatile.Write(ref limiterGain, 1f);
         samplesUntilTick = 0;
     }
 
@@ -153,6 +224,7 @@ public sealed class ConatusEngine
             return;
         }
 
+        var limiting = Volatile.Read(ref limiterOn);
         var i = offset;
         while (i < end)
         {
@@ -165,10 +237,119 @@ public sealed class ConatusEngine
             var run = Math.Min(samplesUntilTick, end - i);
             voices.Process(left, right, i, run);
             envelope.Process(left, right, i, run);
+            reverb.Process(left, right, i, run);
+            eq.Process(left, right, i, run);
+            output.Process(left, right, i, run);
+            if (limiting)
+                limiter.Process(left, right, i, run);
+
             i += run;
             samplesUntilTick -= run;
         }
     }
+
+    /// <summary>
+    /// The patch as it stands, as plain data: every parameter but the momentary ones, the seed,
+    /// the scale a Scala file gave, the locks. Read from the thread that draws the panel.
+    /// </summary>
+    public PresetState CapturePreset(string name, string? description = null)
+    {
+        var state = new PresetState { Name = name, Description = description, Seed = seed };
+        foreach (var info in ParameterTable.All)
+        {
+            if (info.Kind != ParamKind.Trigger)
+                state.Parameters[info.Key] = Parameters.Get(info.Id);
+        }
+
+        if (UserScale is { } scale)
+            state.UserScale = new ScaleState { Name = scale.Name, DegreesCents = [..scale.DegreesCents], PeriodCents = scale.PeriodCents };
+
+        for (var i = 0; i < Locks.Length; i++)
+        {
+            if (Locks[i])
+                state.Locked.Add(ParameterTable.All[i].Key);
+        }
+
+        return state;
+    }
+
+    /// <summary>
+    /// Puts a patch back, from any thread and while the engine sounds: a parameter the patch
+    /// does not name takes its default, a name the table does not know is passed over, and
+    /// every block glides to its new values. A morph under way is stopped. The keys, the bend
+    /// and <see cref="LimiterOn"/> are not part of a patch and stay as they are; the seed is
+    /// taken for the next <see cref="Reset()"/>.
+    /// </summary>
+    public void ApplyPreset(PresetState state)
+    {
+        // Built first: a scale that cannot be one stops the patch before it has changed anything.
+        var scale = ToScale(state.UserScale);
+
+        morph.Cancel();
+        foreach (var info in ParameterTable.All)
+        {
+            if (info.Kind != ParamKind.Trigger)
+                Parameters.Set(info.Id, state.Parameters.TryGetValue(info.Key, out var value) ? value : info.Default);
+        }
+
+        UserScale = scale;
+        seed = state.Seed;
+        Array.Clear(Locks);
+        foreach (var name in state.Locked)
+        {
+            if (ParameterTable.Find(name) is { } info)
+                Locks[info.Index] = true;
+        }
+
+        SnapshotReplaced();
+    }
+
+    /// <summary>
+    /// Travels from the patch that sounds to <paramref name="target"/> over
+    /// <paramref name="seconds"/>: the continuous parameters glide, the others and the target's
+    /// own scale switch halfway. The seed and the locks are not part of the journey. A morph
+    /// begun over a running one starts from where that one has got to.
+    /// </summary>
+    public void Morph(PresetState target, float seconds)
+    {
+        var scale = ToScale(target.UserScale);
+        var from = new float[ParameterTable.Count];
+        Parameters.CopyTo(from);
+        var to = ParameterTable.CreateDefaults();
+        foreach (var info in ParameterTable.All)
+        {
+            if (info.Kind == ParamKind.Trigger)
+                to[info.Index] = from[info.Index];
+            else if (target.Parameters.TryGetValue(info.Key, out var value))
+                to[info.Index] = info.Clamp(value);
+        }
+
+        morph.Start(from, to, scale, seconds);
+        SnapshotReplaced();
+    }
+
+    /// <summary>Stops a morph where it is; the patch stays as far as it has come.</summary>
+    public void CancelMorph()
+    {
+        if (!morph.IsActive)
+            return;
+
+        morph.Cancel();
+        SnapshotReplaced();
+    }
+
+    /// <summary>
+    /// True once for every time the Randomize parameter was fired, by a host or from the panel.
+    /// The roll itself allocates, so the audio thread only notes that it was asked for; a thread
+    /// that may allocate asks here and runs <see cref="Randomizer.RandomizeFromPanel"/>.
+    /// </summary>
+    public bool ConsumeRandomizeRequest() => Interlocked.Exchange(ref randomizeRequested, 0) != 0;
+
+    public void RequestRandomize() => Interlocked.Exchange(ref randomizeRequested, 1);
+
+    internal void SnapshotReplaced() => Interlocked.Increment(ref snapshotVersion);
+
+    private static Scale? ToScale(ScaleState? state) => state is null ? null : new Scale(state.Name, state.DegreesCents, state.PeriodCents);
 
     private static int PlayedNote(MidiInput midi)
     {
@@ -182,6 +363,17 @@ public sealed class ConatusEngine
     /// <summary>Reads the parameter bank and the keys and sets every block's targets. Runs on the audio thread; allocation-free.</summary>
     private void ControlTick()
     {
+        // A roll of the randomizer is only asked for here; a morph writes the bank it is about
+        // to be read from.
+        if (Parameters.Get(ParamId.Randomize) >= 0.5f)
+        {
+            Parameters.Set(ParamId.Randomize, 0f);
+            Interlocked.Exchange(ref randomizeRequested, 1);
+        }
+
+        if (morph.Tick(ControlInterval / sampleRate, Parameters, ref userScale))
+            SnapshotReplaced();
+
         // One snapshot per tick: everything below sees the same patch, and what will later move
         // the markers by itself has one place to do it, in front of the mapper.
         Parameters.CopyTo(resolved);
@@ -219,5 +411,18 @@ public sealed class ConatusEngine
 
         if (jumped)
             voices.SnapPitch();
+
+        reverb.SetSize(resolved[(int)ParamId.ReverbSize]);
+        reverb.SetDecay(resolved[(int)ParamId.ReverbDecay]);
+        reverb.SetLean(resolved[(int)ParamId.ReverbLean]);
+        reverb.SetDiffuse(resolved[(int)ParamId.ReverbDiffuse]);
+        reverb.SetColor(resolved[(int)ParamId.ReverbColor]);
+        reverb.SetWander(resolved[(int)ParamId.ReverbWander]);
+        reverb.SetMix(resolved[(int)ParamId.ReverbMix]);
+        eq.SetLow(resolved[(int)ParamId.EqLow]);
+        eq.SetHigh(resolved[(int)ParamId.EqHigh]);
+        output.SetVolumeDb(resolved[(int)ParamId.Volume]);
+        output.SetMute(resolved[(int)ParamId.Mute] >= 0.5f);
+        Volatile.Write(ref limiterGain, Volatile.Read(ref limiterOn) ? limiter.Gain : 1f);
     }
 }

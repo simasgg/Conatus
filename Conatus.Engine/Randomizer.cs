@@ -1,3 +1,4 @@
+using System.Globalization;
 using Conatus.Dsp.Shared;
 using Conatus.Engine.Parameters;
 
@@ -16,14 +17,25 @@ public enum RandomizeScope
 /// Seeded patch randomization: the same seed always rolls the same patch, so a happy accident can
 /// be written down and recalled. A roll is drawn to be a patch worth hearing, not a uniform
 /// scatter over every range: the pitches stay within reach of the played note, the cutoffs stay
-/// open enough to be heard, the pitch modulation is shallow far more often than deep, and the
-/// voices are always spread evenly about the centre.
+/// open enough to be heard, the pitch modulation is shallow far more often than deep, the voices
+/// are always spread evenly about the centre, a held note never decays to nothing, and the room
+/// is never the whole sound.
 ///
 /// <para>
-/// Each scope draws from a stream of its own, so the rings a seed rolls are the same whether the
-/// markers are rolled with them or not, and a scope added later leaves the patches of the seeds
-/// already written down as they were. So far the rings and the field are rolled; the sound scope
-/// follows with the settings it will cover.
+/// Three scopes, and All for the three together. <b>Rings</b> rolls the six rings, <b>Field</b>
+/// the eight markers, <b>Sound</b> what the voices share - pulse width, resonance, delay feedback
+/// - with the envelope's four stages and the reverb. The scale, the tuning, the EQ, the volume
+/// and the playing switches are the player's and are never rolled. Each scope draws from a
+/// stream of its own, and every ring and every sound setting takes a fixed number of draws
+/// whatever it does with them: so the rings a seed rolls are the same whether the markers are
+/// rolled with them or not, and one rule can change without moving the rest of a seed's patch.
+/// </para>
+///
+/// <para>
+/// <b>Amount</b> is how far the patch goes toward the roll: all the way at 1, where the seed
+/// alone says what comes out, and part of the way below it, each parameter along its own scale.
+/// A small amount is a nudge of the patch that is there. A <b>locked</b> parameter is left as it
+/// is; the draws it would have used are still taken, so locking one changes nothing else.
 /// </para>
 ///
 /// <para>
@@ -34,6 +46,7 @@ public enum RandomizeScope
 public static class Randomizer
 {
     private const ulong FieldStream = 0xC2B2AE3D27D4EB4FUL;
+    private const ulong SoundStream = 0x165667B19E3779F9UL;
 
     // How close to the field's edge a rolled marker may land.
     private const float FieldMargin = 0.05f;
@@ -41,16 +54,78 @@ public static class Randomizer
     // How often a roll puts all eight voices on one pitch.
     private const float UnisonChance = 0.15f;
 
-    public static void Randomize(ParameterBank bank, ulong seed, RandomizeScope scope = RandomizeScope.All)
-    {
-        if (scope is RandomizeScope.All or RandomizeScope.Rings)
-            RollRings(bank, new Xoshiro128(seed));
+    // How often a rolled room stands straight.
+    private const float EvenRoomChance = 0.7f;
 
-        if (scope is RandomizeScope.All or RandomizeScope.Field)
-            RollField(bank, new Xoshiro128(seed ^ FieldStream));
+    /// <summary>
+    /// A roll on an engine: its locks are kept, a morph under way is stopped, and the engine's
+    /// count of replaced patches moves on.
+    /// </summary>
+    public static void Randomize(ConatusEngine engine, ulong seed, RandomizeScope scope = RandomizeScope.All, float amount = 1f)
+    {
+        engine.CancelMorph();
+        Randomize(engine.Parameters, seed, scope, amount, engine.Locks);
+        engine.SnapshotReplaced();
     }
 
-    private static void RollRings(ParameterBank bank, Xoshiro128 rng)
+    /// <summary>
+    /// The Randomize trigger as every host runs it: with the Randomize Seed parameter when it is
+    /// set, otherwise with the next seed out of the host's own <paramref name="seeds"/>, and
+    /// with the scope and the amount the parameters hold. Returns the seed, which is what
+    /// recalls the roll: typed into Randomize Seed it gives the same one again.
+    /// </summary>
+    public static ulong RandomizeFromPanel(ConatusEngine engine, Xoshiro128 seeds)
+    {
+        var bank = engine.Parameters;
+        var set = bank.GetInt(ParamId.RandomizeSeed);
+        var seed = set != 0 ? (ulong)set : (ulong)(1 + seeds.NextInt(ParameterTable.MaxSeed));
+        Randomize(engine, seed, (RandomizeScope)bank.GetInt(ParamId.RandomizeScope), bank.Get(ParamId.RandomizeAmount));
+
+        return seed;
+    }
+
+    /// <summary>The line a host shows after <see cref="RandomizeFromPanel"/>: the seed, the scope and the amount.</summary>
+    public static string Describe(ConatusEngine engine, ulong seed)
+    {
+        var bank = engine.Parameters;
+        var scope = ParameterTable.RandomizeScopes[Math.Clamp(bank.GetInt(ParamId.RandomizeScope), 0, ParameterTable.RandomizeScopes.Count - 1)];
+
+        return $"Randomized: seed {seed}, {scope}, {(bank.Get(ParamId.RandomizeAmount) * 100f).ToString("0", CultureInfo.InvariantCulture)} %";
+    }
+
+    /// <param name="amount">How far the patch goes toward the roll, 0-1.</param>
+    /// <param name="locks">One flag per parameter, by its number: true leaves that parameter as it is. Null locks nothing.</param>
+    public static void Randomize(ParameterBank bank, ulong seed, RandomizeScope scope = RandomizeScope.All, float amount = 1f, bool[]? locks = null)
+    {
+        var roll = new Roll(bank.Count);
+        if (scope is RandomizeScope.All or RandomizeScope.Rings)
+            RollRings(roll, new Xoshiro128(seed));
+
+        if (scope is RandomizeScope.All or RandomizeScope.Field)
+            RollField(roll, new Xoshiro128(seed ^ FieldStream));
+
+        if (scope is RandomizeScope.All or RandomizeScope.Sound)
+            RollSound(roll, new Xoshiro128(seed ^ SoundStream));
+
+        var toward = float.IsNaN(amount) ? 1f : Math.Clamp(amount, 0f, 1f);
+        foreach (var info in ParameterTable.All)
+        {
+            var i = info.Index;
+            if (!roll.Drawn[i] || (locks is not null && locks[i]) || toward <= 0f)
+                continue;
+
+            if (toward >= 1f)
+            {
+                bank.Set(info.Id, roll.Values[i]);
+                continue;
+            }
+
+            var from = info.ToNormalized(bank.Get(info.Id));
+            bank.Set(info.Id, info.FromNormalized(from + (info.ToNormalized(roll.Values[i]) - from) * toward));
+        }
+    }
+
+    private static void RollRings(Roll roll, Xoshiro128 rng)
     {
         for (var r = 0; r < ParameterTable.RingCount; r++)
         {
@@ -99,8 +174,8 @@ public static class Randomizer
                     break;
             }
 
-            bank.Set(ParameterTable.Ring((RingId)r, RingPart.Position), position);
-            bank.Set(ParameterTable.Ring((RingId)r, RingPart.Spread), spread);
+            roll.Put(ParameterTable.Ring((RingId)r, RingPart.Position), position);
+            roll.Put(ParameterTable.Ring((RingId)r, RingPart.Spread), spread);
         }
     }
 
@@ -117,12 +192,69 @@ public static class Randomizer
         return from + (to - from) * along;
     }
 
-    private static void RollField(ParameterBank bank, Xoshiro128 rng)
+    private static void RollField(Roll roll, Xoshiro128 rng)
     {
         for (var v = 0; v < ParameterTable.VoiceCount; v++)
         {
-            bank.Set(ParameterTable.Voice(v, VoiceAxis.X), rng.NextRange(FieldMargin, 1f - FieldMargin));
-            bank.Set(ParameterTable.Voice(v, VoiceAxis.Y), rng.NextRange(FieldMargin, 1f - FieldMargin));
+            roll.Put(ParameterTable.Voice(v, VoiceAxis.X), rng.NextRange(FieldMargin, 1f - FieldMargin));
+            roll.Put(ParameterTable.Voice(v, VoiceAxis.Y), rng.NextRange(FieldMargin, 1f - FieldMargin));
+        }
+    }
+
+    private static void RollSound(Roll roll, Xoshiro128 rng)
+    {
+        // Two draws for every setting, used or not, in this order for good.
+        static (float First, float Second) Draw(Xoshiro128 rng) => (rng.NextFloat(), rng.NextFloat());
+
+        // The pulse: near square more often than thin. Resonance and feedback low most of the
+        // time - both get loud and long quickly, and a roll should not be all ringing.
+        var (a, b) = Draw(rng);
+        roll.Put(ParamId.PulseWidth, 0.5f + 0.4f * (2f * a - 1f) * MathF.Abs(2f * a - 1f));
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.Resonance, 0.7f * a * a);
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.DelayFeedback, 0.9f * a * a);
+
+        // The envelope: quick attacks more often than slow ones, up to a second and a half; a
+        // sustain level that leaves a held note well in hearing.
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.Attack, 0.002f * MathF.Pow(750f, a * a));
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.Decay, 0.05f * MathF.Pow(60f, a));
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.Sustain, 0.4f + 0.6f * a);
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.Release, 0.1f * MathF.Pow(60f, a));
+
+        // The room: any size but the smallest, a tail of a second or two up to a quarter of a
+        // minute in the largest, straight more often than leaning, never the whole sound and
+        // never none of it.
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.ReverbSize, 0.2f + 0.8f * a);
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.ReverbDecay, 0.1f + 0.5f * a);
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.ReverbLean, a < EvenRoomChance ? 0f : 1.2f * b - 0.6f);
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.ReverbDiffuse, 0.4f + 0.6f * a);
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.ReverbColor, 0.25f + 0.65f * a);
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.ReverbWander, 0.7f * a * a);
+        (a, b) = Draw(rng);
+        roll.Put(ParamId.ReverbMix, 0.1f + 0.5f * a);
+    }
+
+    /// <summary>What a roll came to: the values it drew, and which parameters it drew them for.</summary>
+    private sealed class Roll(int count)
+    {
+        public readonly float[] Values = new float[count];
+        public readonly bool[] Drawn = new bool[count];
+
+        public void Put(ParamId id, float value)
+        {
+            Values[(int)id] = ParameterTable.Get(id).Clamp(value);
+            Drawn[(int)id] = true;
         }
     }
 }

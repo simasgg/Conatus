@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.Globalization;
+using Conatus.Dsp.Reverb;
 using Conatus.Dsp.Voices;
 using Conatus.Engine;
 using Conatus.Engine.Mapping;
 using Conatus.Engine.Parameters;
 using Conatus.Engine.Playing;
+using Conatus.Engine.Presets;
 using Conatus.Engine.Scales;
 using Conatus.TestHarness;
 
@@ -18,12 +20,23 @@ using Conatus.TestHarness;
 //     --note <n>           without a MIDI file one key is held from before the run-up to the end
 //                          of the file: this one, as a number or a name (default C3, 48)
 //     --scl <path>         read a Scala file as the user scale and select it
-//     --seed <n>           roll the rings and the markers from this seed, and start the voices
-//                          from it; without it the init patch is rendered
+//     --preset <name|path> start from a preset: a .conatus file, or a name (or Family/Name) looked
+//                          up in the factory bank and then in the player's
+//     --seed <n>           roll a patch from this seed, and start the engine from it; without it
+//                          the preset is rendered, or the init patch
+//     --scope <all|rings|field|sound>  what the roll touches (default all)
+//     --amount <0-1>       how far the patch goes toward the roll (default 1)
+//     --lock <Name>        leave this parameter out of the roll (repeatable)
 //     --set <Name=Value>   override one parameter (enum name or display name; repeatable). A bare
 //                          number is the stored value ("Voice3X=0.9", "Attack=0.02", "Volume=-6");
 //                          anything else is read as the panel shows it ("Attack=20 ms",
 //                          "PitchSpread=25 %", "Scale=Dorian"). Applied after a --seed roll
+//     --save-preset <path> write the patch as it is after all of the above to a .conatus file
+//     --preset-name <name> the name stored in that file (default: the file's name)
+//     --describe <text>    the description stored in that file
+//     --morph <at> <seconds> <name|path>  from that time into the file, travel to a preset over
+//                          so many seconds (repeatable)
+//     --no-limiter         render without the limiter at the end of the chain
 //     --at <seconds> <Name=Value>  change a parameter at that time into the file (repeatable)
 //     --ramp <from> <to> <Name=Value>  move a parameter in a straight line from where it is at
 //                          <from> seconds to the value at <to> seconds (repeatable)
@@ -56,6 +69,15 @@ var pick = PickMode.Projected;
 var tap = ModulationTap.Voice;
 var orbit = 0.0;
 ulong? seed = null;
+var scope = RandomizeScope.All;
+var amount = 1f;
+var locked = new List<ParamInfo>();
+string? presetName = null;
+string? savePresetPath = null;
+string? savePresetName = null;
+string? savePresetDescription = null;
+var morphs = new List<(double Seconds, float Length, string Preset)>();
+var limiter = true;
 string? midiPath = null;
 string? scalaPath = null;
 var heldNote = ConatusEngine.DefaultNote;
@@ -79,6 +101,42 @@ for (var i = 0; i < args.Length; i++)
         outputPath = Path.GetFullPath(args[++i]);
     else if (Is(a, "--seed") && hasValue)
         seed = ulong.Parse(args[++i], CultureInfo.InvariantCulture);
+    else if (Is(a, "--preset") && hasValue)
+        presetName = args[++i];
+    else if (Is(a, "--save-preset") && hasValue)
+        savePresetPath = Path.GetFullPath(args[++i]);
+    else if (Is(a, "--preset-name") && hasValue)
+        savePresetName = args[++i];
+    else if (Is(a, "--describe") && hasValue)
+        savePresetDescription = args[++i];
+    else if (Is(a, "--amount") && hasValue)
+        amount = float.Parse(args[++i], CultureInfo.InvariantCulture);
+    else if (Is(a, "--no-limiter"))
+        limiter = false;
+    else if (Is(a, "--scope") && hasValue)
+    {
+        if (!Enum.TryParse(args[++i], true, out scope) || !Enum.IsDefined(scope))
+        {
+            Console.WriteLine($"--scope takes all, rings, field or sound, not '{args[i]}'.");
+            return 1;
+        }
+    }
+    else if (Is(a, "--lock") && hasValue)
+    {
+        if (ParameterTable.Find(args[++i]) is not { } lockedInfo)
+        {
+            Console.WriteLine($"Unknown parameter '{args[i]}'. Use --dump-params to list them.");
+            return 1;
+        }
+
+        locked.Add(lockedInfo);
+    }
+    else if (Is(a, "--morph") && i + 3 < args.Length)
+    {
+        var at = double.Parse(args[++i], CultureInfo.InvariantCulture);
+        var length = float.Parse(args[++i], CultureInfo.InvariantCulture);
+        morphs.Add((at, length, args[++i]));
+    }
     else if (Is(a, "--orbit") && hasValue)
         orbit = double.Parse(args[++i], CultureInfo.InvariantCulture);
     else if (Is(a, "--midi") && hasValue)
@@ -154,10 +212,39 @@ if (seconds <= 0 || sampleRate <= 0 || block <= 0 || preroll < 0 || fadeMs < 0)
     return 1;
 }
 
-var engine = new ConatusEngine { Pick = pick, Tap = tap };
+var engine = new ConatusEngine { Pick = pick, Tap = tap, LimiterOn = limiter };
 var bank = engine.Parameters;
+
+// One library for everything that names a preset: the factory bank it finds from here, and the player's.
+var library = new PresetLibrary(Directory.GetCurrentDirectory());
+string? presetShown = null;
+if (presetName is not null)
+{
+    if (!TryLoadPreset(library, presetName, out var state, out var presetPath))
+        return 1;
+
+    engine.ApplyPreset(state);
+    presetShown = state.Name;
+    Console.WriteLine($"Preset: {state.Name}  ({presetPath})");
+    if (!string.IsNullOrWhiteSpace(state.Description))
+        Console.WriteLine($"        {state.Description}");
+}
+
+var morphTargets = new List<(double Seconds, float Length, PresetState State)>();
+foreach (var (at, length, name) in morphs)
+{
+    if (!TryLoadPreset(library, name, out var state, out _))
+        return 1;
+
+    morphTargets.Add((at, length, state));
+}
+
+morphTargets.Sort((x, y) => x.Seconds.CompareTo(y.Seconds));
+foreach (var info in locked)
+    engine.Locks[info.Index] = true;
+
 if (seed is { } rolled)
-    Randomizer.Randomize(bank, rolled);
+    Randomizer.Randomize(engine, rolled, scope, amount);
 
 if (scalaPath is not null)
 {
@@ -195,6 +282,16 @@ foreach (var (info, value) in overrides)
     Console.WriteLine($"Set   : {info.Name} = {info.Format(bank.Get(info.Id))}");
 }
 
+if (savePresetPath is not null)
+{
+    var state = engine.CapturePreset(savePresetName ?? Path.GetFileNameWithoutExtension(savePresetPath), savePresetDescription);
+    if (seed is { } kept)
+        state.Seed = kept;
+
+    PresetIo.Save(state, savePresetPath);
+    Console.WriteLine($"Saved : {savePresetPath}  ({state.Parameters.Count} parameters, seed {state.Seed})");
+}
+
 // With no MIDI file to play, a key goes down before the engine starts and stays down: the
 // envelope has long settled when the file begins, and what is heard is the patch itself.
 var firstNote = heldNote;
@@ -215,7 +312,11 @@ engine.Prepare(sampleRate, block);
 if (seed is { } start)
     engine.Reset(start);
 
-PrintPatch(engine, pick, tap, seed, firstNote, midiPath is null ? "held" : "MIDI file's first");
+var origin = presetShown is null ? "init" : $"preset {presetShown}";
+if (seed is { } shown)
+    origin = string.Create(CultureInfo.InvariantCulture, $"{(presetShown is null ? "" : origin + ", ")}seed {shown} ({scope.ToString().ToLowerInvariant()}, amount {amount:0.##}{(locked.Count > 0 ? $", {locked.Count} locked" : "")})");
+
+PrintPatch(engine, pick, tap, origin, firstNote, midiPath is null ? "held" : "MIDI file's first");
 
 var total = (int)(seconds * sampleRate);
 var left = new float[total];
@@ -245,6 +346,8 @@ if (orbit > 0)
 
 var next = 0;
 var nextMidi = 0;
+var nextMorph = 0;
+var heldDown = 0f;
 for (var pos = 0; pos < total;)
 {
     for (; next < changes.Count && (int)(changes[next].Seconds * sampleRate) <= pos; next++)
@@ -257,6 +360,13 @@ for (var pos = 0; pos < total;)
     for (; nextMidi < midiEvents.Count && midiEvents[nextMidi].Frame <= pos; nextMidi++)
         Send(engine.Midi, midiEvents[nextMidi].Message);
 
+    for (; nextMorph < morphTargets.Count && (int)(morphTargets[nextMorph].Seconds * sampleRate) <= pos; nextMorph++)
+    {
+        var (at, over, state) = morphTargets[nextMorph];
+        engine.Morph(state, over);
+        Console.WriteLine(FormattableString.Invariant($"At {at,5:0.00} s: morph to {state.Name} over {over:0.##} s"));
+    }
+
     // A block ends where the next change or the next MIDI message begins, so each lands on its
     // sample in any block size.
     var length = Math.Min(block, total - pos);
@@ -265,6 +375,9 @@ for (var pos = 0; pos < total;)
 
     if (nextMidi < midiEvents.Count)
         length = Math.Min(length, midiEvents[nextMidi].Frame - pos);
+
+    if (nextMorph < morphTargets.Count)
+        length = Math.Min(length, (int)(morphTargets[nextMorph].Seconds * sampleRate) - pos);
 
     // Each marker goes round its own figure: across in one time, up and down in a longer one,
     // and no two markers in the same times, so the eight never line up twice the same way.
@@ -313,12 +426,14 @@ for (var pos = 0; pos < total;)
     }
 
     engine.Process(left, right, pos, length);
+    heldDown = MathF.Max(heldDown, engine.LimiterReductionDb);
     pos += length;
 }
 
 clock.Stop();
 Fade(left, right, (int)(fadeMs * sampleRate / 1000.0));
 Analyze(left, right, sampleRate);
+Console.WriteLine(!limiter ? "Limit : off" : heldDown > 0f ? FormattableString.Invariant($"Limit : held the sound down by up to {heldDown:0.0} dB") : "Limit : never reached");
 
 new WavFile { SampleRate = sampleRate, Left = left, Right = right }.Write(outputPath);
 var rendered = seconds + preroll;
@@ -327,6 +442,30 @@ Console.WriteLine($"Output: {outputPath}  ({total} frames @ {sampleRate} Hz, {se
 return 0;
 
 static bool Is(string arg, string name) => arg.Equals(name, StringComparison.OrdinalIgnoreCase);
+
+// A preset by its path, or by its name in the factory bank and then in the player's.
+static bool TryLoadPreset(PresetLibrary library, string nameOrPath, out PresetState state, out string path)
+{
+    state = null!;
+    path = library.Find(nameOrPath) ?? "";
+    if (path.Length == 0)
+    {
+        Console.WriteLine($"Preset '{nameOrPath}' not found: it is not a file, and neither the factory bank ({library.FactoryFolder ?? "none found"}) nor {library.UserFolder} has one of that name.");
+        return false;
+    }
+
+    try
+    {
+        state = PresetIo.Load(path);
+    }
+    catch (Exception e) when (e is FormatException or IOException or UnauthorizedAccessException)
+    {
+        Console.WriteLine($"Cannot read {path}: {e.Message}");
+        return false;
+    }
+
+    return true;
+}
 
 static void Send(MidiInput midi, TimedMidi message)
 {
@@ -437,7 +576,7 @@ static void DumpParameters()
 
 // The patch as the mapper reads it at the start of the render: how it is played, the six rings,
 // then what each voice gets from them on one note.
-static void PrintPatch(ConatusEngine engine, PickMode pick, ModulationTap tap, ulong? seed, int note, string noteIs)
+static void PrintPatch(ConatusEngine engine, PickMode pick, ModulationTap tap, string origin, int note, string noteIs)
 {
     var inv = CultureInfo.InvariantCulture;
     var bank = engine.Parameters;
@@ -450,9 +589,14 @@ static void PrintPatch(ConatusEngine engine, PickMode pick, ModulationTap tap, u
 
     string Shown(ParamId id) => ParameterTable.Get(id).Format(values[(int)id]);
 
-    Console.WriteLine($"Patch : {(seed is { } s ? $"seed {s}" : "init")}, pick {pick.ToString().ToLowerInvariant()}, tap {tap.ToString().ToLowerInvariant()}");
+    Console.WriteLine($"Patch : {origin}, pick {pick.ToString().ToLowerInvariant()}, tap {tap.ToString().ToLowerInvariant()}");
     Console.WriteLine($"Scale : {scale.Name} in {ParameterTable.RootNotes[root]} ({scale.DegreesCents.Count} pitches every {scale.PeriodCents.ToString("0.#", inv)} ct), A4 {Shown(ParamId.TuningA4)}; the {noteIs} note is {NoteName(note)}");
     Console.WriteLine($"Play  : attack {Shown(ParamId.Attack)}, decay {Shown(ParamId.Decay)}, sustain {Shown(ParamId.Sustain)}, release {Shown(ParamId.Release)}, glide {Shown(ParamId.Glide)}, hold {Shown(ParamId.Hold).ToLowerInvariant()}, bend {Shown(ParamId.BendRange)}");
+    var tail = PlateReverb.DecaySeconds(values[(int)ParamId.ReverbDecay]) * PlateReverb.SizeScale(values[(int)ParamId.ReverbSize]);
+    Console.WriteLine(values[(int)ParamId.ReverbMix] <= 0f
+        ? "Reverb: none (mix 0 %)"
+        : string.Create(inv, $"Reverb: size {Shown(ParamId.ReverbSize)}, decay {Shown(ParamId.ReverbDecay)} (a tail of about {tail:0.0} s), lean {Shown(ParamId.ReverbLean)}, diffuse {Shown(ParamId.ReverbDiffuse)}, color {Shown(ParamId.ReverbColor)}, wander {Shown(ParamId.ReverbWander)}, mix {Shown(ParamId.ReverbMix)}"));
+    Console.WriteLine($"Output: EQ low {Shown(ParamId.EqLow)}, high {Shown(ParamId.EqHigh)}, volume {Shown(ParamId.Volume)}, mute {Shown(ParamId.Mute).ToLowerInvariant()}, limiter {(engine.LimiterOn ? "on" : "off")}");
     Console.Write("Rings :");
     foreach (var ring in Enum.GetValues<RingId>())
     {

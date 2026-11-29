@@ -1,4 +1,5 @@
 using System.Globalization;
+using Conatus.Dsp.Output;
 
 namespace Conatus.Engine.Parameters;
 
@@ -79,6 +80,7 @@ public sealed class ParamInfo
             throw new ArgumentException($"{id}: default {defaultValue} is outside [{min}, {max}].", nameof(defaultValue));
 
         Id = id;
+        Key = id.ToString();
         Group = group;
         Name = name;
         ShortName = shortName;
@@ -93,6 +95,10 @@ public sealed class ParamInfo
     }
 
     public ParamId Id { get; }
+
+    /// <summary>The name a preset keeps the value under: the <see cref="ParamId"/> member's name.</summary>
+    public string Key { get; }
+
     public int Index => (int)Id;
     public ParamGroup Group { get; }
     public string Name { get; }
@@ -208,5 +214,5 @@ public static class Units
     public const string Target = "target";
 
     /// <summary>A decibel range whose minimum is at or below this reads "-inf" at the bottom and means silence.</summary>
-    public const float SilenceDb = -60f;
+    public const float SilenceDb = OutputStage.SilenceDb;
 }

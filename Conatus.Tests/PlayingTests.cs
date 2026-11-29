@@ -12,16 +12,26 @@ namespace Conatus.Tests;
 /// The engine played: silence until a key goes down, the envelope on what the voices sound, Hold
 /// keeping the gate open with or without a key, every voice in tune with the scale - measured in
 /// the audio, voice by voice - the played note, the bend and A4 moving them, tied notes gliding
-/// and struck ones not.
+/// and struck ones not. All of it is heard with the reverb out of the way: at a mix of nothing
+/// the chain behind the envelope passes the sound bit for bit, and what is measured is the voices
+/// and the envelope alone.
 /// </summary>
 public class PlayingTests(ITestOutputHelper output)
 {
     private const int SampleRate = 48000;
     private const int Tick = ConatusEngine.ControlInterval;
 
-    private static ConatusEngine Make(int sampleRate = SampleRate, ulong seed = 1)
+    private static ConatusEngine Dry()
     {
         var engine = new ConatusEngine();
+        engine.Parameters.Set(ParamId.ReverbMix, 0f);
+
+        return engine;
+    }
+
+    private static ConatusEngine Make(int sampleRate = SampleRate, ulong seed = 1)
+    {
+        var engine = Dry();
         engine.Prepare(sampleRate, 512);
         engine.Reset(seed);
 
@@ -145,7 +155,7 @@ public class PlayingTests(ITestOutputHelper output)
 
         // The voices do not know about the envelope, so a second engine that drones at full
         // level from the same seed gives them bare. Its own attack is over in a millisecond.
-        var bare = new ConatusEngine();
+        var bare = Dry();
         bare.Parameters.Set(ParamId.Hold, true);
         bare.Parameters.Set(ParamId.Sustain, 1f);
         bare.Parameters.Set(ParamId.Attack, 0.001f);
@@ -153,7 +163,7 @@ public class PlayingTests(ITestOutputHelper output)
         bare.Reset(3);
         var (voicesL, voicesR) = Render(bare, 1);
 
-        var engine = new ConatusEngine();
+        var engine = Dry();
         engine.Parameters.Set(ParamId.Attack, attack);
         engine.Parameters.Set(ParamId.Decay, decay);
         engine.Parameters.Set(ParamId.Sustain, sustain);
@@ -363,10 +373,8 @@ public class PlayingTests(ITestOutputHelper output)
         var worst = 0.0;
         for (var voice = 0; voice < ParameterTable.VoiceCount; voice++)
         {
-            var engine = new ConatusEngine
-            {
-                UserScale = ScalaParser.Parse("! meanquar.scl\n1/4-comma meantone scale\n12\n76.04900\n193.15686\n310.26471\n5/4\n503.42157\n579.47057\n696.57843\n25/16\n889.73529\n1006.84314\n1082.89214\n2/1\n"),
-            };
+            var engine = Dry();
+            engine.UserScale = ScalaParser.Parse("! meanquar.scl\n1/4-comma meantone scale\n12\n76.04900\n193.15686\n310.26471\n5/4\n503.42157\n579.47057\n696.57843\n25/16\n889.73529\n1006.84314\n1082.89214\n2/1\n");
             var bank = engine.Parameters;
             SelectScale(bank, scaleName, root);
             bank.Set(ParamId.PitchPosition, 0.4f);
@@ -402,7 +410,7 @@ public class PlayingTests(ITestOutputHelper output)
     public void The_Played_Note_And_A4_Say_Where_A_Voice_Sounds(int sampleRate, int note, float a4, double expectedHz)
     {
         // No spread on the pitch ring: every voice is on the played note itself.
-        var engine = new ConatusEngine();
+        var engine = Dry();
         var bank = engine.Parameters;
         bank.Set(ParamId.PitchSpread, 0f);
         bank.Set(ParamId.TuningA4, a4);
@@ -426,7 +434,7 @@ public class PlayingTests(ITestOutputHelper output)
     public void The_Bend_Moves_Every_Voice_By_Its_Range(int bend, int range, double semitones)
     {
         // On a scale with wide steps, so a bend the scale swallowed would show as no bend at all.
-        var engine = new ConatusEngine();
+        var engine = Dry();
         var bank = engine.Parameters;
         SelectScale(bank, "Slendro", 0);
         bank.Set(ParamId.PitchSpread, 0f);
@@ -449,7 +457,7 @@ public class PlayingTests(ITestOutputHelper output)
     public void A_Tied_Note_Is_Glided_To_And_A_Struck_One_Is_Not()
     {
         const float glide = 0.2f;
-        var engine = new ConatusEngine();
+        var engine = Dry();
         var bank = engine.Parameters;
         bank.Set(ParamId.PitchSpread, 0f);
         bank.Set(ParamId.Glide, glide);
@@ -509,8 +517,9 @@ public class PlayingTests(ITestOutputHelper output)
             return step;
         }
 
-        var engine = new ConatusEngine();
-        Randomizer.Randomize(engine.Parameters, seed);
+        var engine = Dry();
+        Randomizer.Randomize(engine.Parameters, seed, RandomizeScope.Rings);
+        Randomizer.Randomize(engine.Parameters, seed, RandomizeScope.Field);
         engine.Parameters.Set(ParamId.Sustain, 1f);
         engine.Midi.NoteOn(48, 100);
         engine.Prepare(SampleRate, 512);
@@ -531,7 +540,7 @@ public class PlayingTests(ITestOutputHelper output)
     [Fact]
     public void With_No_Glide_Time_A_Tied_Note_Starts_On_Its_Pitch_Too()
     {
-        var engine = new ConatusEngine();
+        var engine = Dry();
         var bank = engine.Parameters;
         bank.Set(ParamId.PitchSpread, 0f);
         bank.Set(ParamId.Glide, 0f);
@@ -549,7 +558,7 @@ public class PlayingTests(ITestOutputHelper output)
     [Fact]
     public void The_Last_Scale_Of_The_List_Is_The_One_That_Was_Given()
     {
-        var engine = new ConatusEngine();
+        var engine = Dry();
         var bank = engine.Parameters;
         bank.Set(ParamId.PitchSpread, 0f);
         Select(engine, "User");
@@ -581,7 +590,7 @@ public class PlayingTests(ITestOutputHelper output)
     {
         float[] Sound(Action<ParameterBank>? set)
         {
-            var engine = new ConatusEngine();
+            var engine = Dry();
             Select(engine, "Major");
             set?.Invoke(engine.Parameters);
             engine.Midi.NoteOn(49, 100);

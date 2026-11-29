@@ -99,7 +99,7 @@ public static class ParameterTable
     {
         foreach (var info in All)
         {
-            if (string.Equals(info.Id.ToString(), name, StringComparison.OrdinalIgnoreCase) || string.Equals(info.Name, name, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(info.Key, name, StringComparison.OrdinalIgnoreCase) || string.Equals(info.Name, name, StringComparison.OrdinalIgnoreCase))
                 return info;
         }
 
@@ -157,7 +157,7 @@ public static class ParameterTable
         rows.Add(Linear(ParamId.TuningA4, ParamGroup.Scale, "A4", "A4", 415f, 466f, 440f, Units.Hertz));
 
         rows.Add(Linear(ParamId.ReverbSize, ParamGroup.Reverb, "Reverb Size", "Rv Size", 0f, 1f, 0.6f, Units.Percent));
-        rows.Add(Linear(ParamId.ReverbDecay, ParamGroup.Reverb, "Reverb Decay", "Rv Decay", 0f, 1f, 0.6f, Units.Percent));
+        rows.Add(Linear(ParamId.ReverbDecay, ParamGroup.Reverb, "Reverb Decay", "Rv Decay", 0f, 1f, 0.4f, Units.Percent));
         rows.Add(Linear(ParamId.ReverbLean, ParamGroup.Reverb, "Reverb Lean", "Rv Lean", -1f, 1f, 0f, Units.Percent));
         rows.Add(Linear(ParamId.ReverbDiffuse, ParamGroup.Reverb, "Reverb Diffuse", "Rv Diff", 0f, 1f, 0.75f, Units.Percent));
         rows.Add(Linear(ParamId.ReverbColor, ParamGroup.Reverb, "Reverb Color", "Rv Color", 0f, 1f, 0.5f, Units.Percent));
