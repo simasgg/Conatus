@@ -9,9 +9,13 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+    <!-- LibraryImport (the audio thread's scheduling class, the parent console) generates
+         marshalling stubs that need unsafe code. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
-    <!-- The audio callback will share the process with the GC: the workstation concurrent
-         collector keeps collections short and off the hot path. -->
+    <!-- The audio callback shares the process with the GC: the workstation concurrent collector
+         and the sustained-low-latency mode Program sets keep collections short and off the hot
+         path. -->
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <TieredPGO>true</TieredPGO>
@@ -21,6 +25,14 @@
     <Product>Conatus</Product>
     <Description>Conatus - an eight-oscillator drift synth.</Description>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Output devices (WASAPI shared and exclusive, the list of endpoints), ASIO drivers and
+         MIDI input ports. -->
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="NAudio.Asio" Version="2.2.1" />
+    <PackageReference Include="NAudio.Midi" Version="2.2.1" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Conatus.Engine\Conatus.Engine.csproj" />

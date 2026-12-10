@@ -9,6 +9,12 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- The part of NAudio that runs anywhere: here only for the WAV writer behind the recorder
+         and the bounce. The standalone adds the Windows device packages on top. -->
+    <PackageReference Include="NAudio.Core" Version="2.2.1" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Conatus.Dsp\Conatus.Dsp.csproj" />
   </ItemGroup>
 

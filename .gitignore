@@ -515,3 +515,7 @@ conatus_*.wav
 *.md
 !README.md
 !CHANGELOG.md
+
+# Pictures of the developer panel's pages, written by the standalone's --screenshot switch when
+# it is pointed at a folder here.
+/shots/

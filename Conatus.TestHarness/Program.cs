@@ -145,7 +145,7 @@ for (var i = 0; i < args.Length; i++)
         scalaPath = Path.GetFullPath(args[++i]);
     else if (Is(a, "--note") && hasValue)
     {
-        if (!TryReadNote(args[++i], out heldNote))
+        if (!NoteNames.TryParse(args[++i], out heldNote))
         {
             Console.WriteLine($"--note takes a MIDI note number or a name such as C3 or F#2, not '{args[i]}'.");
             return 1;
@@ -305,7 +305,7 @@ else
     firstNote = notes.Count > 0 ? notes[0] : ConatusEngine.DefaultNote;
     var last = midiEvents.Count > 0 ? midiEvents[^1].Message.Seconds : 0.0;
     Console.WriteLine(FormattableString.Invariant($"MIDI  : {midiPath}  ({midiEvents.Count} messages, {notes.Count} notes, the last at {last:0.00} s)"));
-    Console.WriteLine($"Notes : {string.Join(" ", notes.Take(32).Select(n => NoteName(n)))}{(notes.Count > 32 ? " ..." : "")}");
+    Console.WriteLine($"Notes : {string.Join(" ", notes.Take(32).Select(n => NoteNames.Name(n)))}{(notes.Count > 32 ? " ..." : "")}");
 }
 
 engine.Prepare(sampleRate, block);
@@ -489,48 +489,6 @@ static void Send(MidiInput midi, TimedMidi message)
     }
 }
 
-// A MIDI note number, or a name: a letter, an optional # or b, and the octave, with C4 = 60.
-static bool TryReadNote(string text, out int note)
-{
-    if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out note))
-        return note is >= 0 and <= 127;
-
-    note = 0;
-    var name = text.Trim();
-    var letter = name.Length > 0 ? "C D EF G A B".IndexOf(char.ToUpperInvariant(name[0])) : -1;
-    if (letter < 0)
-        return false;
-
-    var rest = name[1..];
-    if (rest.StartsWith('#'))
-    {
-        letter++;
-        rest = rest[1..];
-    }
-    else if (rest.StartsWith('b'))
-    {
-        letter--;
-        rest = rest[1..];
-    }
-
-    if (!int.TryParse(rest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var octave))
-        return false;
-
-    note = (octave + 1) * 12 + letter;
-
-    return note is >= 0 and <= 127;
-}
-
-// The nearest key's name, and how many cents the pitch lies from it when it is not on a key.
-static string NoteName(float note)
-{
-    var key = (int)MathF.Round(note);
-    var cents = (note - key) * 100f;
-    var name = $"{ParameterTable.RootNotes[(key % 12 + 12) % 12]}{(int)Math.Floor(key / 12.0) - 1}";
-
-    return MathF.Abs(cents) < 0.05f ? name : $"{name} {cents.ToString("+0.0;-0.0", CultureInfo.InvariantCulture)} ct";
-}
-
 // "Name=Value": a bare number is the stored value, anything else is read as the panel shows it.
 static bool TryReadAssignment(string text, out ParamInfo info, out float value)
 {
@@ -590,7 +548,7 @@ static void PrintPatch(ConatusEngine engine, PickMode pick, ModulationTap tap, s
     string Shown(ParamId id) => ParameterTable.Get(id).Format(values[(int)id]);
 
     Console.WriteLine($"Patch : {origin}, pick {pick.ToString().ToLowerInvariant()}, tap {tap.ToString().ToLowerInvariant()}");
-    Console.WriteLine($"Scale : {scale.Name} in {ParameterTable.RootNotes[root]} ({scale.DegreesCents.Count} pitches every {scale.PeriodCents.ToString("0.#", inv)} ct), A4 {Shown(ParamId.TuningA4)}; the {noteIs} note is {NoteName(note)}");
+    Console.WriteLine($"Scale : {scale.Name} in {ParameterTable.RootNotes[root]} ({scale.DegreesCents.Count} pitches every {scale.PeriodCents.ToString("0.#", inv)} ct), A4 {Shown(ParamId.TuningA4)}; the {noteIs} note is {NoteNames.Name(note)}");
     Console.WriteLine($"Play  : attack {Shown(ParamId.Attack)}, decay {Shown(ParamId.Decay)}, sustain {Shown(ParamId.Sustain)}, release {Shown(ParamId.Release)}, glide {Shown(ParamId.Glide)}, hold {Shown(ParamId.Hold).ToLowerInvariant()}, bend {Shown(ParamId.BendRange)}");
     var tail = PlateReverb.DecaySeconds(values[(int)ParamId.ReverbDecay]) * PlateReverb.SizeScale(values[(int)ParamId.ReverbSize]);
     Console.WriteLine(values[(int)ParamId.ReverbMix] <= 0f
@@ -611,7 +569,7 @@ static void PrintPatch(ConatusEngine engine, PickMode pick, ModulationTap tap, s
     for (var v = 0; v < ParameterTable.VoiceCount; v++)
     {
         var sounds = scale.Quantize(note + map.Semitones[v], root);
-        var pitch = $"{NoteName(sounds)} ({(sounds - note).ToString("+0.##;-0.##;0", inv)} st)";
+        var pitch = $"{NoteNames.Name(sounds)} ({(sounds - note).ToString("+0.##;-0.##;0", inv)} st)";
         var delay = map.DelaySeconds[v] < 1f ? (map.DelaySeconds[v] * 1000f).ToString("0.0", inv) + " ms" : map.DelaySeconds[v].ToString("0.00", inv) + " s";
         var cutoff = map.CutoffHz[v] >= 1000f ? (map.CutoffHz[v] / 1000f).ToString("0.00", inv) + " kHz" : map.CutoffHz[v].ToString("0", inv) + " Hz";
         var x = values[(int)ParameterTable.Voice(v, VoiceAxis.X)];
